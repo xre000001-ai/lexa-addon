@@ -1,0 +1,233 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { createServer, getPublicBaseUrl } = require('./server');
+const { evalPassTxt, parseMasterVariants, buildSingleVariantMaster, rewriteCnoM3u8, cardsFromPlaylist } = require('./cno-source');
+const { hiQuality, extractLangs, toDirectHostUrl } = require('./vega-source');
+const { rewriteFliM3u8 } = require('./fli-source');
+const { parseStremioId, resolveMetaFast } = require('./tmdb');
+
+async function runUnitTests() {
+  // 0. getPublicBaseUrl BeamUp normalization
+  assert.equal(
+    getPublicBaseUrl({ headers: { host: '293c2a7d7dd6-lexa', 'x-forwarded-proto': 'http' } }),
+    'https://293c2a7d7dd6-lexa.baby-beamup.club'
+  );
+  assert.equal(
+    getPublicBaseUrl({ headers: { host: '293c2a7d7dd6-lexa.baby-beamup.club', 'x-forwarded-proto': 'http' } }),
+    'https://293c2a7d7dd6-lexa.baby-beamup.club'
+  );
+  assert.equal(
+    getPublicBaseUrl({ headers: { host: 'evil.com<script>', 'x-forwarded-proto': 'javascript' } }),
+    'http://evil.comscript'
+  );
+  assert.equal(parseStremioId('movie', '%E0%A4%A'), null);
+
+  // 1. Cno pass.txt evaluator + variant parser + TYPE=AUDIO vmaster + m3u8 rewriter
+  const tok = evalPassTxt('window.__cbTest("abc.123.xyz");', '__cbTest');
+  assert.equal(tok, 'abc.123.xyz');
+
+  const sampleMaster = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a1",NAME="Japanese",LANGUAGE="jpn",DEFAULT=YES,URI="/api/v/aud"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=16000000,RESOLUTION=3840x2160,CODECS="avc1.640033",VIDEO-RANGE=SDR,AUDIO="a1"',
+    'https://v.lumenbox.top/v/test/3840x2160/index.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.640028",VIDEO-RANGE=SDR,AUDIO="a1"',
+    'https://v.lumenbox.top/v/test/1920x1080/index.m3u8',
+  ].join('\n');
+  const { variants, audioTracks } = parseMasterVariants(sampleMaster, 'https://dexter.pw/api/s/18/tv/95479/1/1?v=3');
+  assert.equal(variants.length, 2);
+  assert.equal(audioTracks.length, 1);
+  assert.equal(variants[0].q, 2160);
+  assert.equal(variants[1].q, 1080);
+
+  const singleMaster = buildSingleVariantMaster(sampleMaster, 1080, 6000000);
+  assert.ok(singleMaster.includes('#EXT-X-MEDIA:TYPE=AUDIO'));
+  assert.ok(singleMaster.includes('1920x1080'));
+  assert.ok(!singleMaster.includes('3840x2160'));
+
+  const sampleChild = [
+    '#EXTM3U',
+    '#EXT-X-MAP:URI="https://v.lumenbox.top/v/test/3840x2160/init.webp"',
+    '#EXTINF:6.006,',
+    'https://v.lumenbox.top/v/test/3840x2160/seg-00001.webp',
+  ].join('\n');
+  const rewritten = rewriteCnoM3u8(sampleChild, 'https://v.lumenbox.top/v/test/3840x2160/index.m3u8', '127.0.0.1:8080', 'https://dexter.pw', 'http://127.0.0.1:7025');
+  assert.ok(rewritten.includes('http://127.0.0.1:7025/cn-play/seg.mp4?t='), 'init.webp & seg-00001.webp should be proxied');
+
+  // 2. VegaMovies quality, language & PixelDrain mapping
+  assert.equal(hiQuality('Movie 4K HDR10'), 2160);
+  assert.equal(hiQuality('Movie 720p Dual Audio'), 720);
+  assert.equal(hiQuality('Movie 480p'), 480);
+  assert.deepEqual(extractLangs('Dual Audio {Hindi-English-Tamil}'), ['Hindi', 'English', 'Tamil']);
+  assert.equal(toDirectHostUrl('pixel', 'https://pixeldrain.dev/u/cL8mV4fK'), 'https://pixeldrain.dev/api/file/cL8mV4fK');
+
+  // 3. Fli m3u8 rewriter
+  const flRewritten = rewriteFliM3u8('#EXTM3U\n#EXT-X-MAP:URI="/f/init"', 'https://s.fli.cx/s/abc.m3u8', '127.0.0.1:8080', 'https://fli.cx', 'http://127.0.0.1:7025');
+  assert.ok(flRewritten.includes('http://127.0.0.1:7025/fl-play/seg.mp4?t='), 'fli /f/ segment should be proxied');
+
+  // 4. Cno cardsFromPlaylist uses meta.originalLanguage when track name missing
+  const noAudioMaster = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080',
+    'https://v.lumenbox.top/v/test/1920x1080/index.m3u8',
+  ].join('\n');
+  const koCards = cardsFromPlaylist({
+    srvNum: 1,
+    srvMeta: { label: 'Server 1', note: '' },
+    masterText: noAudioMaster,
+    masterUrl: 'https://dexter.pw/api/s/1/tv/93405/1/1',
+    px: 'direct',
+    origin: 'https://dexter.pw',
+    meta: { title: 'Squid Game', year: 2021, tmdbId: '93405', isSeries: true, season: 1, episode: 1, epTitle: '', originalLanguage: 'Korean' },
+    subtitles: [],
+    publicBaseUrl: 'http://127.0.0.1:7025',
+  });
+  assert.equal(koCards[0]._lang, 'Korean');
+
+  const squidMeta = await resolveMetaFast('series', 'tt10919420:1:1');
+  assert.equal(squidMeta && squidMeta.originalLanguage, 'Korean');
+
+  console.log('Unit tests passed!');
+}
+
+function assertPhoenixCardFormat(s, isSeries) {
+  const lines = String(s.title || '').split('\n');
+  assert.ok(/^\u25a5 (?:\d{3,4}|Auto) \u25a5$/.test(s.name), `Bad name badge: ${s.name}`);
+  assert.ok(lines[0] && lines[0].startsWith('\u29c9 '), `Missing title line: ${s.title}`);
+  if (isSeries) {
+    assert.ok(lines[1] && lines[1].startsWith(' \u23e3 S'), `Missing episode line: ${s.title}`);
+    assert.ok(lines[2] && lines[2].startsWith(' \u2318 '), `Missing source line: ${s.title}`);
+  } else {
+    assert.ok(lines[1] && lines[1].startsWith(' \u2318 '), `Missing source line: ${s.title}`);
+  }
+}
+
+async function runLiveE2E() {
+  const srv = createServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const h = await fetch(`${base}/_health`).then((r) => r.json());
+    assert.equal(h.ok, 1);
+    assert.equal(h.alwaysProxy, true);
+    console.log('Health initial pools:', JSON.stringify({
+      cno: h.pools.cno.goodCount,
+      vega: h.pools.vega.goodCount,
+      fli: h.pools.fli.goodCount,
+    }));
+
+    // 1. Test Inception (tt1375666) across ALL 3 sources: Cno, Vega, Fli!
+    const mv = await fetch(`${base}/stream/movie/tt1375666.json?tmo=11000`).then((r) => r.json());
+    const cnMv = mv.streams.filter((s) => s._lxSrc === 'cn');
+    const vgMv = mv.streams.filter((s) => s._lxSrc === 'vg');
+    const flMv = mv.streams.filter((s) => s._lxSrc === 'fl');
+    console.log(`Inception streams -> total=${mv.streams.length}, cno=${cnMv.length}, vega=${vgMv.length}, fli=${flMv.length}`);
+    assert.ok(cnMv.length >= 3, 'Expected >= 3 Cno streams');
+    assert.ok(vgMv.length >= 2, 'Expected >= 2 VegaMovies streams');
+    assert.ok(flMv.length >= 2, 'Expected >= 2 Fli streams');
+    assert.ok(!vgMv.some((s) => /10\s*gbps/i.test(String(s._srv || s.title || ''))), 'Expected no 10Gbps VegaMovies streams');
+    for (const s of mv.streams) assertPhoenixCardFormat(s, false);
+
+    // Verify Cno m3u8 + init segment playback via proxy!
+    const cnFirst = cnMv[0];
+    const m3uRes = await fetch(cnFirst.url, { signal: AbortSignal.timeout(10000) });
+    assert.equal(m3uRes.status, 200);
+    const m3uTxt = await m3uRes.text();
+    assert.ok(m3uTxt.includes('#EXTM3U'), 'Expected valid Cno child m3u8');
+    const initMatch = /URI="([^"]+)"/.exec(m3uTxt);
+    assert.ok(initMatch, 'Expected rewritten #EXT-X-MAP URI');
+    const segRes = await fetch(initMatch[1], { signal: AbortSignal.timeout(10000) });
+    assert.equal(segRes.status, 200);
+    const segBuf = Buffer.from(await segRes.arrayBuffer());
+    assert.ok(segBuf.length > 100, 'Expected Cno fMP4 init segment bytes');
+    console.log(`Cno live playback verified: ${cnFirst.quality}p init=${segBuf.length}B`);
+
+    // Verify Fli m3u8 + segment + subtitle playback via proxy!
+    const flFirst = flMv[0];
+    const flM3uRes = await fetch(flFirst.url, { signal: AbortSignal.timeout(10000) });
+    assert.equal(flM3uRes.status, 200);
+    const flM3uTxt = await flM3uRes.text();
+    assert.ok(flM3uTxt.includes('#EXTM3U'), 'Expected valid Fli child m3u8');
+    const flSegMatch = /URI="([^"]+)"/.exec(flM3uTxt) || /^(http[^\s]+)$/m.exec(flM3uTxt);
+    assert.ok(flSegMatch, 'Expected Fli segment URI');
+    const flSegRes = await fetch(flSegMatch[1], { headers: { Range: 'bytes=0-511' }, signal: AbortSignal.timeout(10000) });
+    assert.ok(flSegRes.status === 200 || flSegRes.status === 206, `Unexpected Fli seg status ${flSegRes.status}`);
+    const flSegBuf = Buffer.from(await flSegRes.arrayBuffer());
+    assert.ok(flSegBuf.length > 0, 'Expected Fli segment bytes');
+    console.log(`Fli live playback verified: ${flFirst._srv} ${flFirst.quality}p bytes=${flSegBuf.length}`);
+    if (flFirst.subtitles && flFirst.subtitles.length) {
+      const fsubRes = await fetch(flFirst.subtitles[0].url, { signal: AbortSignal.timeout(10000) });
+      assert.equal(fsubRes.status, 200);
+      assert.ok((await fsubRes.text()).includes('WEBVTT'), 'Expected Fli WEBVTT subtitle');
+      console.log(`Fli subtitle proxy verified (${flFirst.subtitles.length} tracks)`);
+    }
+
+    // Verify VegaMovies MKV Range/stream playback via proxy (read first chunk cleanly even if server returns 200 full stream)
+    const vgFirst = vgMv.find((s) => /FSLv2|PixelDrain/i.test(s._srv)) || vgMv[0];
+    const vgAc = new AbortController();
+    const vgT = setTimeout(() => vgAc.abort(), 15000);
+    const vgRes = await fetch(vgFirst.url, { headers: { Range: 'bytes=0-511' }, signal: vgAc.signal });
+    assert.ok(vgRes.status === 206 || vgRes.status === 200, `Unexpected Vega status ${vgRes.status}`);
+    const reader = vgRes.body.getReader();
+    const firstChunk = await reader.read();
+    await reader.cancel().catch(() => {});
+    clearTimeout(vgT);
+    assert.ok(firstChunk.value && firstChunk.value.length > 0, 'Expected Vega stream bytes');
+    console.log(`VegaMovies live playback verified: ${vgFirst._srv} ${vgFirst.quality}p status=${vgRes.status} bytes=${firstChunk.value.length}`);
+
+    // 2. Test Anime: Jujutsu Kaisen S01E01 (tt12343534:1:1) — Cno servers 18/19/22/23 + Fli!
+    const anime = await fetch(`${base}/stream/series/tt12343534:1:1.json?tmo=12000`, { signal: AbortSignal.timeout(15000) }).then((r) => r.json());
+    const cnAni = anime.streams.filter((s) => s._lxSrc === 'cn');
+    const flAni = anime.streams.filter((s) => s._lxSrc === 'fl');
+    console.log(`JJK Anime S01E01 -> total=${anime.streams.length}, cno=${cnAni.length}, fli=${flAni.length}`);
+    assert.ok(cnAni.length >= 4, 'Expected Cno anime servers (18/19/22/23)');
+    assert.ok(cnAni.some((s) => /Server 18/i.test(s._srv) && /Japanese/i.test(s._lang)), 'Expected Cno Server 18 Japanese Sub');
+    assert.ok(cnAni.some((s) => /Server 19/i.test(s._srv) && /English/i.test(s._lang)), 'Expected Cno Server 19 English Dub');
+    for (const s of anime.streams) assertPhoenixCardFormat(s, true);
+
+    // Verify Cno Server 18 vmaster -> audio child + video child + settlar.io segment!
+    const srv18 = cnAni.find((s) => /Server 18/i.test(s._srv));
+    const vmRes = await fetch(srv18.url, { signal: AbortSignal.timeout(10000) });
+    assert.equal(vmRes.status, 200);
+    const vmTxt = await vmRes.text();
+    assert.ok(vmTxt.includes('#EXT-X-MEDIA:TYPE=AUDIO'), 'Expected preserved #EXT-X-MEDIA:TYPE=AUDIO');
+    const audUri = /TYPE=AUDIO[^\n]*URI="([^"]+)"/.exec(vmTxt);
+    assert.ok(audUri, 'Expected proxied audio playlist URI');
+    const audChild = await fetch(audUri[1], { signal: AbortSignal.timeout(10000) });
+    assert.equal(audChild.status, 200);
+    const audTxt = await audChild.text();
+    assert.ok(audTxt.includes('#EXTM3U'), 'Expected valid audio child m3u8');
+    const firstTs = /^(http[^\s]+)$/m.exec(audTxt);
+    assert.ok(firstTs, 'Expected proxied audio segment URI');
+    const tsRes = await fetch(firstTs[1], { headers: { Range: 'bytes=0-511' }, signal: AbortSignal.timeout(10000) });
+    assert.ok(tsRes.status === 200 || tsRes.status === 206, `Unexpected anime ts status ${tsRes.status}`);
+    console.log(`Cno Anime Server 18 playback (audio+video+ts) verified: status=${tsRes.status}`);
+
+    // 3. Test Breaking Bad S01E01 (tt0903747:1:1)
+    const tv = await fetch(`${base}/stream/series/tt0903747:1:1.json?tmo=12000`, { signal: AbortSignal.timeout(15000) }).then((r) => r.json());
+    const cnTv = tv.streams.filter((s) => s._lxSrc === 'cn');
+    const vgTv = tv.streams.filter((s) => s._lxSrc === 'vg');
+    const flTv = tv.streams.filter((s) => s._lxSrc === 'fl');
+    console.log(`Breaking Bad S01E01 -> total=${tv.streams.length}, cno=${cnTv.length}, vega=${vgTv.length}, fli=${flTv.length}`);
+    assert.ok(cnTv.length >= 2, 'Expected Cno TV episode streams');
+    assert.ok(vgTv.length >= 2, 'Expected VegaMovies TV episode streams');
+    assert.ok(flTv.length >= 2, 'Expected Fli TV episode streams');
+    assert.ok(!vgTv.some((s) => /10\s*gbps/i.test(String(s._srv || s.title || ''))), 'Expected no 10Gbps VegaMovies TV streams');
+    for (const s of tv.streams) assertPhoenixCardFormat(s, true);
+
+    console.log('ALL LIVE E2E TESTS PASSED!');
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+}
+
+(async () => {
+  await runUnitTests();
+  await runLiveE2E();
+  process.exit(0);
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
