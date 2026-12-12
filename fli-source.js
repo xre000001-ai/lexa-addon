@@ -258,6 +258,32 @@ function pickFliSubtitles(tracks, px, publicBaseUrl) {
   return out;
 }
 
+const FliUA = 'Mozilla/5.0';
+async function fliDirectFetch(url, rawOpts = {}, validate = null) {
+  const r = await fetch(url, {
+    method: rawOpts.method || 'GET',
+    headers: Object.assign({ 'User-Agent': FliUA }, rawOpts.headers || {}),
+    redirect: 'follow',
+    signal: AbortSignal.timeout(Math.max(1200, rawOpts.timeoutMs || 4500)),
+  });
+  const body = Buffer.from(await r.arrayBuffer());
+  const hdrs = {};
+  r.headers.forEach((v, k) => { hdrs[k.toLowerCase()] = v; });
+  const res = { status: r.status, body, finalUrl: r.url || url, headers: hdrs, px: 'direct' };
+  if (validate && !validate(res)) throw new Error(`direct status ${r.status}`);
+  return res;
+}
+
+async function fliFetchWithFallback(url, rawOpts = {}, poolOpts = {}) {
+  const st = fliPool.poolStatus ? fliPool.poolStatus() : { goodCount: 0 };
+  if (st.goodCount > 0 && poolOpts.preferPx !== 'direct') {
+    try {
+      return await fliPool.fetchViaPool(url, rawOpts, poolOpts);
+    } catch (_) { /* fall back to direct */ }
+  }
+  return fliDirectFetch(url, rawOpts, poolOpts.validate);
+}
+
 async function getFliStreams(meta, publicBaseUrl, deadlineMs) {
   if (!meta || !meta.imdbId || !/^tt\d+$/i.test(meta.imdbId)) return [];
   const type = meta.isSeries ? 'tv' : 'movie';
@@ -279,9 +305,9 @@ async function getFliStreams(meta, publicBaseUrl, deadlineMs) {
 
   let srcRes;
   try {
-    srcRes = await fliPool.fetchViaPool(sourcesUrl, { headers: hdrs, timeoutMs: Math.min(2400, rem()) }, {
+    srcRes = await fliFetchWithFallback(sourcesUrl, { headers: hdrs, timeoutMs: Math.min(2400, rem()) }, {
       hedges: 4,
-      maxRetries: 12,
+      maxRetries: 8,
       validate: (r) => r && r.status === 200 && r.body && r.body.toString('utf8').includes('"sources"'),
     });
   } catch (e) {
@@ -290,7 +316,7 @@ async function getFliStreams(meta, publicBaseUrl, deadlineMs) {
     return [];
   }
 
-  const subsP = fliPool.fetchViaPool(subsUrl, { headers: hdrs, timeoutMs: Math.min(2600, rem()) }, {
+  const subsP = fliFetchWithFallback(subsUrl, { headers: hdrs, timeoutMs: Math.min(2600, rem()) }, {
     hedges: 2,
     maxRetries: 4,
     preferPx: srcRes.px,
@@ -331,7 +357,7 @@ async function getFliStreams(meta, publicBaseUrl, deadlineMs) {
     Promise.all(hlsSources.slice(0, 8).map(async (src) => {
       if (Date.now() > deadlineMs - 550) return;
       try {
-        const pr = await fliPool.fetchViaPool(src.url, { headers: hdrs, timeoutMs: Math.min(3600, rem()) }, {
+        const pr = await fliFetchWithFallback(src.url, { headers: hdrs, timeoutMs: Math.min(3600, rem()) }, {
           hedges: 3,
           maxRetries: 4,
           preferPx: srcRes.px,
@@ -480,7 +506,7 @@ async function handleFliPlay(req, res, urlObj, publicBaseUrl) {
           break;
         }
         try {
-          const up = await fliPool.fetchViaPool(mUrl, {
+          const up = await fliFetchWithFallback(mUrl, {
             headers: { Referer: `${ref}/`, Origin: ref },
             timeoutMs: 3200,
           }, {
@@ -538,9 +564,29 @@ async function handleFliPlay(req, res, urlObj, publicBaseUrl) {
   }
 
   let candidates = fliPool.getFastNodesForHost(data.u, 36, data.px);
-  if (!candidates.length) {
-    await fliPool.waitForGood(2500);
+  if (!candidates.length && data.px !== 'direct') {
+    await fliPool.waitForGood(1200);
     candidates = fliPool.getFastNodesForHost(data.u, 32, data.px);
+  }
+  if (data.px === 'direct' || !candidates.length) {
+    try {
+      const dr = await fetch(data.u, {
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        headers: Object.assign({ 'User-Agent': FliUA, Referer: `${ref}/`, Origin: ref }, req.headers && req.headers.range ? { Range: req.headers.range } : {}),
+        redirect: 'follow',
+        signal: AbortSignal.timeout(9500),
+      });
+      if (dr.ok || dr.status === 206) {
+        const buf = req.method === 'HEAD' ? Buffer.alloc(0) : Buffer.from(await dr.arrayBuffer());
+        const ct0 = dr.headers.get('content-type') || 'video/mp4';
+        const ct = /^(?:image\/|application\/octet-stream)/i.test(ct0) ? 'video/mp4' : ct0;
+        const outH = { 'Content-Type': ct, 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
+        const cl = dr.headers.get('content-length'); if (cl) outH['Content-Length'] = cl;
+        const cr = dr.headers.get('content-range'); if (cr) outH['Content-Range'] = cr;
+        res.writeHead(dr.status, outH);
+        return res.end(buf);
+      }
+    } catch { /* fall through to pool if available */ }
   }
 
   if (req.method !== 'HEAD' && !hasBoundedRange) {
@@ -596,7 +642,7 @@ async function handleFliSub(req, res, urlObj) {
   const urls = [data.u, ...(Array.isArray(data.fb) ? data.fb : [])];
   try {
     const fetchOneSub = async (subUrl) => {
-      const r = await fliPool.fetchViaPool(subUrl, {
+      const r = await fliFetchWithFallback(subUrl, {
         headers: { Referer: `${ref}/`, Origin: ref, Accept: 'text/vtt,text/plain,*/*' },
         timeoutMs: 4500,
       }, {
