@@ -5,6 +5,7 @@ const { createServer, getPublicBaseUrl } = require('./server');
 const { evalPassTxt, parseMasterVariants, buildSingleVariantMaster, rewriteCnoM3u8, cardsFromPlaylist } = require('./cno-source');
 const { hiQuality, extractLangs, toDirectHostUrl } = require('./vega-source');
 const { rewriteFliM3u8 } = require('./fli-source');
+const hg = require('./huangguo-source');
 const { parseStremioId, resolveMetaFast } = require('./tmdb');
 
 async function runUnitTests() {
@@ -87,6 +88,17 @@ async function runUnitTests() {
 
   const squidMeta = await resolveMetaFast('series', 'tt10919420:1:1');
   assert.equal(squidMeta && squidMeta.originalLanguage, 'Korean');
+
+  // 5. Huangguo Drama unit checks (catalog HTML + Next.js payload + lang mapping)
+  assert.equal(hg.normLang('en', 'English'), 'eng');
+  assert.equal(hg.normLang('zh-Hant', '繁體中文'), 'zho');
+  assert.equal(hg.normLang('ja', '日本語'), 'jpn');
+  const hgSampleHtml = `<article class="hg-poster" data-drama-card="10438"><a href="/en/video/10438/"><img src="/_next/image/?url=https%3A%2F%2Fhuangguodrama.ai%2Fcovers%2Fd%2F10438.jpg&w=640" /><span class="hg-drama-card__episode">7 episodes available</span></a><h3 class="hg-poster__title"><a href="/en/detail/10438/">Wolf King</a></h3><p class="hg-poster__meta">Chinese audio</p><p class="hg-poster__hook">Test hook</p></article>`;
+  const hgCards = hg.parseCatalogCards(hgSampleHtml);
+  assert.equal(hgCards.length, 1);
+  assert.equal(hgCards[0].id, 'hg:10438');
+  assert.equal(hgCards[0].poster, 'https://huangguodrama.ai/covers/d/10438.jpg');
+  assert.equal(hgCards[0].name, 'Wolf King');
 
   console.log('Unit tests passed!');
 }
@@ -216,6 +228,22 @@ async function runLiveE2E() {
     assert.ok(flTv.length >= 2, 'Expected Fli TV episode streams');
     assert.ok(!vgTv.some((s) => /10\s*gbps/i.test(String(s._srv || s.title || ''))), 'Expected no 10Gbps VegaMovies TV streams');
     for (const s of tv.streams) assertPhoenixCardFormat(s, true);
+
+    // 4. Test Huangguo Drama catalog, meta, stream, and subtitles HTTP routes!
+    const hgMan = await fetch(`${base}/manifest.json`).then((r) => r.json());
+    assert.ok(hgMan.catalogs.some((c) => c.id === 'huangguo'), 'Manifest missing huangguo catalog');
+    const hgCat = await fetch(`${base}/catalog/series/huangguo/genre=Chinese.json`).then((r) => r.json());
+    assert.ok(Array.isArray(hgCat.metas) && hgCat.metas.length >= 10, 'Expected >=10 Chinese dramas');
+    const hgSearch = await fetch(`${base}/catalog/series/huangguo/search=wolf.json`).then((r) => r.json());
+    assert.ok(Array.isArray(hgSearch.metas) && hgSearch.metas.length >= 1, 'Expected search results for wolf');
+    const hgMeta = await fetch(`${base}/meta/series/hg:10438.json`).then((r) => r.json());
+    assert.ok(hgMeta.meta && Array.isArray(hgMeta.meta.videos) && hgMeta.meta.videos.length >= 5, 'Expected episodes in hg:10438 meta');
+    const hgStr = await fetch(`${base}/stream/series/hg:10438:1:2.json`).then((r) => r.json());
+    assert.ok(Array.isArray(hgStr.streams) && hgStr.streams.length >= 1, 'Expected streams for hg:10438:1:2');
+    assertPhoenixCardFormat(hgStr.streams[0], true);
+    const hgSubs = await fetch(`${base}/subtitles/series/hg:10438:1:1.json`).then((r) => r.json());
+    assert.ok(Array.isArray(hgSubs.subtitles) && hgSubs.subtitles.length >= 6, 'Expected >=6 subtitle tracks for hg:10438:1:1');
+    console.log(`Huangguo Drama E2E verified: cat=${hgCat.metas.length}, search=${hgSearch.metas.length}, eps=${hgMeta.meta.videos.length}, streams=${hgStr.streams.length}, subs=${hgSubs.subtitles.length}`);
 
     console.log('ALL LIVE E2E TESTS PASSED!');
   } finally {

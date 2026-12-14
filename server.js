@@ -8,6 +8,7 @@ const fliPool = require('./fli-pool');
 const { getCnoStreams, handleCnoPlay, handleCnoSub } = require('./cno-source');
 const { getVegaStreams, handleVegaPlay } = require('./vega-source');
 const { getFliStreams, handleFliPlay, handleFliSub, getUpstreamState } = require('./fli-source');
+const hg = require('./huangguo-source');
 
 const PORT = parseInt(process.env.PORT || '7025', 10);
 const ADDON_VERSION = require('./package.json').version || '1.0.0';
@@ -16,16 +17,42 @@ const BASE_MANIFEST = {
   id: 'com.lexa.stremio',
   version: ADDON_VERSION,
   name: 'Lexa',
-  description: 'Independent Movies & Series Stremio addon powered by Cno, VegaMovies & Fli with dedicated multi-node proxy pools',
+  description: 'Independent Movies & Series Stremio addon powered by Cno, VegaMovies, Fli & Huangguo Drama with dedicated multi-node proxy pools',
   types: ['movie', 'series'],
-  idPrefixes: ['tt', 'tmdb'],
-  resources: ['stream'],
-  catalogs: [],
+  idPrefixes: ['tt', 'tmdb', 'hg'],
+  resources: [
+    'catalog',
+    { name: 'meta', types: ['series'], idPrefixes: ['hg'] },
+    'stream',
+    { name: 'subtitles', types: ['series'], idPrefixes: ['hg'] },
+  ],
+  catalogs: [
+    {
+      type: 'series',
+      id: 'huangguo',
+      name: 'Huangguo Drama',
+      extra: [
+        { name: 'genre', options: hg.CATEGORIES.map((c) => c.name) },
+        { name: 'search' },
+        { name: 'skip' },
+      ],
+    },
+  ],
   behaviorHints: {
     configurable: true,
     configurationRequired: false,
   },
 };
+
+function manifestFor(cfg) {
+  if (!cfg || cfg.huangguo !== false) return BASE_MANIFEST;
+  return {
+    ...BASE_MANIFEST,
+    idPrefixes: ['tt', 'tmdb'],
+    resources: ['stream'],
+    catalogs: [],
+  };
+}
 
 function getPublicBaseUrl(req) {
   const envUrl = process.env.PUBLIC_URL || process.env.ADDON_URL;
@@ -64,7 +91,7 @@ function sendJson(res, code, obj) {
 }
 
 function parseCfg(rawCfg) {
-  const cfg = { cno: true, vega: true, fli: true };
+  const cfg = { cno: true, vega: true, fli: true, huangguo: true };
   if (!rawCfg) return cfg;
   try {
     const b64 = String(rawCfg).replace(/-/g, '+').replace(/_/g, '/');
@@ -73,6 +100,7 @@ function parseCfg(rawCfg) {
       if (obj.cn === 0 || obj.cn === false || obj.cno === 0 || obj.cno === false) cfg.cno = false;
       if (obj.vg === 0 || obj.vg === false || obj.vega === 0 || obj.vega === false) cfg.vega = false;
       if (obj.fl === 0 || obj.fl === false || obj.fli === 0 || obj.fli === false) cfg.fli = false;
+      if (obj.hg === 0 || obj.hg === false || obj.huangguo === 0 || obj.huangguo === false) cfg.huangguo = false;
     }
   } catch { /* ignore invalid cfg */ }
   return cfg;
@@ -116,6 +144,10 @@ function renderConfigureHtml(baseUrl) {
     <div><strong>Fli</strong><span>4K / 1080p / 720p HLS + Subtitles via fli.cx &amp; fli-pool</span></div>
     <input id="fl" type="checkbox" checked>
   </label>
+  <label class="card">
+    <div><strong>Huangguo Drama</strong><span>Short Dramas (Chinese, Japanese, Harem, Western, DramaBox, ReelShort…) + 12-lang VTT</span></div>
+    <input id="hg" type="checkbox" checked>
+  </label>
   <div class="actions">
     <a id="install" class="btn primary" href="#">Install in Stremio</a>
     <button id="copy" class="btn" type="button">Copy Manifest URL</button>
@@ -128,8 +160,9 @@ function buildUrl() {
   const cn = document.getElementById('cn').checked;
   const vg = document.getElementById('vg').checked;
   const fl = document.getElementById('fl').checked;
-  if (cn && vg && fl) return base + '/manifest.json';
-  const cfg = btoa(JSON.stringify({ cn: cn ? 1 : 0, vg: vg ? 1 : 0, fl: fl ? 1 : 0 })).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
+  const hg = document.getElementById('hg').checked;
+  if (cn && vg && fl && hg) return base + '/manifest.json';
+  const cfg = btoa(JSON.stringify({ cn: cn ? 1 : 0, vg: vg ? 1 : 0, fl: fl ? 1 : 0, hg: hg ? 1 : 0 })).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
   return base + '/cfg/' + cfg + '/manifest.json';
 }
 function sync() {
@@ -140,6 +173,7 @@ function sync() {
 document.getElementById('cn').onchange = sync;
 document.getElementById('vg').onchange = sync;
 document.getElementById('fl').onchange = sync;
+document.getElementById('hg').onchange = sync;
 document.getElementById('copy').onclick = () => navigator.clipboard && navigator.clipboard.writeText(buildUrl());
 sync();
 </script>
@@ -294,8 +328,12 @@ function createServer() {
       return res.end(renderConfigureHtml(getPublicBaseUrl(req)));
     }
 
-    if (path === '/manifest.json' || /^\/cfg\/[^/]+\/manifest\.json$/.test(path)) {
-      return sendJson(res, 200, BASE_MANIFEST);
+    if (path === '/manifest.json') {
+      return sendJson(res, 200, manifestFor(null));
+    }
+    const cfgManM = /^\/cfg\/([^/]+)\/manifest\.json$/.exec(path);
+    if (cfgManM) {
+      return sendJson(res, 200, manifestFor(parseCfg(cfgManM[1])));
     }
 
     if (path === '/cn-play' || /^\/cn-play\/[^/]+\.(?:m3u8|mp4|ts|webp)$/i.test(path)) {
@@ -321,7 +359,45 @@ function createServer() {
     const tmoParam = parseInt(urlObj.searchParams.get('tmo') || '0', 10);
     const tmoMs = Number.isFinite(tmoParam) ? Math.min(15000, Math.max(0, tmoParam)) : 0;
 
-    let m = /^\/stream\/([^/]+)\/([^/]+)\.json$/.exec(path);
+    let decodedPath = path;
+    try { decodedPath = decodeURIComponent(path); } catch { decodedPath = path; }
+
+    let m = /^(?:\/cfg\/([^/]+))?\/catalog\/series\/huangguo(?:\/(.*))?\.json$/.exec(decodedPath);
+    if (m) {
+      const reqCfg = parseCfg(m[1] || null);
+      if (!reqCfg.huangguo) return sendJson(res, 200, { metas: [] });
+      const ex = {};
+      if (m[2]) m[2].split('&').forEach((kv) => { const idx = kv.indexOf('='); if (idx > 0) ex[kv.slice(0, idx)] = decodeURIComponent(kv.slice(idx + 1)); });
+      for (const [qk, qv] of urlObj.searchParams) if (!ex[qk]) ex[qk] = qv;
+      const metas = await hg.getCatalog(ex.genre || '', ex.search || '', Number(ex.skip || 0) || 0, tmoMs || 8000).catch(() => []);
+      return sendJson(res, 200, { metas });
+    }
+
+    m = /^(?:\/cfg\/([^/]+))?\/meta\/series\/hg:(\d+)(?:[:/]\d+[:/]\d+)?\.json$/.exec(decodedPath);
+    if (m) {
+      const reqCfg = parseCfg(m[1] || null);
+      if (!reqCfg.huangguo) return sendJson(res, 200, { meta: null });
+      const meta = await hg.getMeta(m[2], tmoMs || 8000).catch(() => null);
+      return sendJson(res, 200, { meta });
+    }
+
+    m = /^(?:\/cfg\/([^/]+))?\/subtitles\/series\/hg:(\d+)(?:[:/](\d+)[:/](\d+))?(?:\/[^/]+)?\.json$/.exec(decodedPath);
+    if (m) {
+      const reqCfg = parseCfg(m[1] || null);
+      if (!reqCfg.huangguo) return sendJson(res, 200, { subtitles: [] });
+      const subtitles = await hg.getSubtitles(m[2], Number(m[3] || 1), Number(m[4] || 1), tmoMs || 8000).catch(() => []);
+      return sendJson(res, 200, { subtitles });
+    }
+
+    m = /^(?:\/cfg\/([^/]+))?\/stream\/series\/hg:(\d+)(?:[:/](\d+)[:/](\d+))?\.json$/.exec(decodedPath);
+    if (m) {
+      const reqCfg = parseCfg(m[1] || null);
+      if (!reqCfg.huangguo) return sendJson(res, 200, { streams: [] });
+      const streams = await hg.getStreams(m[2], Number(m[3] || 1), Number(m[4] || 1), tmoMs || 8000).catch(() => []);
+      return sendJson(res, 200, { streams });
+    }
+
+    m = /^\/stream\/([^/]+)\/([^/]+)\.json$/.exec(path);
     if (m) {
       return handleStream(req, res, m[1], m[2], parseCfg(null), tmoMs);
     }

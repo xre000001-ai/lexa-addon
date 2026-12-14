@@ -502,9 +502,17 @@ async function getVegaStreams(meta, publicBaseUrl, deadlineMs) {
     });
   }), Math.max(500, deadlineMs - Date.now() - 450));
 
+  const vgStreamable = (e) => {
+    if (!e || !e.mb) return 1;
+    if (e.q >= 2160) return e.mb <= 38000 ? 2 : (e.mb <= 50000 ? 1 : 0);
+    if (e.q >= 1080) return e.mb <= 24000 ? 2 : 1;
+    return 2;
+  };
   resolvedEntries.sort((a, b) => {
     if (b.q !== a.q) return b.q - a.q;
     if (a.langTier !== b.langTier) return a.langTier - b.langTier;
+    const stDiff = vgStreamable(b) - vgStreamable(a);
+    if (stDiff !== 0) return stDiff;
     if (a.optRank !== b.optRank) return a.optRank - b.optRank;
     return b.mb - a.mb;
   });
