@@ -1,26 +1,44 @@
 'use strict';
 
-const BASE_URL = (process.env.HUANGGUO_BASE || 'https://huangguodrama.ai').replace(/\/+$/, '');
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36';
+const crypto = require('node:crypto');
+const { webcrypto } = crypto;
+const subtle = webcrypto.subtle;
 
-const CATEGORIES = [
-  { name: 'Popular', path: '/en/library/?sort=popular' },
-  { name: 'New', path: '/en/library/?sort=new' },
-  { name: 'Library', path: '/en/library/' },
-  { name: 'Chinese', path: '/en/category/chinese/' },
-  { name: 'Japanese', path: '/en/category/japanese/' },
-  { name: 'Harem', path: '/en/category/hougong/' },
-  { name: 'Western', path: '/en/category/western/' },
-  { name: 'DramaBox', path: '/en/collections/dramabox-free/' },
-  { name: 'ReelShort', path: '/en/collections/reelshort-free/' },
-  { name: 'ShortTV', path: '/en/collections/shorttv-free/' },
-  { name: 'FlexTV', path: '/en/collections/flextv-free/' },
-  { name: 'MoboReels', path: '/en/collections/moboreels-free/' },
-  { name: 'NetShort', path: '/en/collections/netshort-free/' },
-  { name: 'CrazyMaple', path: '/en/collections/crazymaple-free/' },
-  { name: 'AI Romance', path: '/en/collections/spicy-ai-romance/' },
-  { name: 'Identity Swap', path: '/en/collections/identity-swap-dramas/' },
+const BASE_URL = (process.env.HUANGGUO_BASE || 'https://huangguoai.com').replace(/\/+$/, '');
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36';
+const IMG_KEY = Buffer.from('f5d965df75336270', 'utf8');
+const IMG_IV = Buffer.from('97b60394abc2fbe1', 'utf8');
+
+const BASE_CATEGORIES = [
+  { name: 'Latest', path: '/en/' },
+  { name: 'Recommended', path: '/en/recommend/' },
+  { name: 'Hot Rankings', path: '/en/ranks/hot/' },
+  { name: 'HuangguoAI Originals', path: '/en/original/' },
+  { name: 'AI Short Dramas', path: '/en/ai-duanju/' },
+  { name: 'AI Anime Dramas', path: '/en/ai-manju/' },
+  { name: 'Urban', path: '/en/tag/dushi/' },
+  { name: 'Modern', path: '/en/tag/xiandai/' },
+  { name: 'Harem', path: '/en/tag/hougong/' },
+  { name: 'Fantasy', path: '/en/tag/qihuan/' },
+  { name: 'Ancient Style', path: '/en/tag/gufeng/' },
+  { name: 'Campus', path: '/en/tag/xiaoyuan/' },
+  { name: 'System', path: '/en/tag/xitong/' },
+  { name: 'Mature Woman', path: '/en/tag/shunv/' },
+  { name: 'Dominant Male Lead', path: '/en/tag/dananzhu/' },
+  { name: 'Strong Female Lead', path: '/en/tag/danvzhu/' },
+  { name: 'Sweet Pampering', path: '/en/tag/tianchong/' },
+  { name: 'Workplace', path: '/en/tag/zhichang/' },
+  { name: 'Counterattack', path: '/en/tag/nixi/' },
+  { name: 'Mind-Bending Plots', path: '/en/tag/naodong/' },
+  { name: 'Superpowers', path: '/en/tag/chaonengli/' },
+  { name: 'NTR', path: '/en/tag/ntr/' },
+  { name: 'Cuckold', path: '/en/tag/lvmao/' },
+  { name: 'Classmate', path: '/en/tag/tongxue/' },
 ];
+
+let _dynamicCategories = BASE_CATEGORIES.slice();
+let _discoverAt = 0;
+let _discoverFlight = null;
 
 const LANG_MAP = {
   en: 'eng', eng: 'eng',
@@ -43,11 +61,12 @@ const LANG_MAP = {
 };
 
 const CAT_TTL = 10 * 60 * 1000;
+const DISCOVER_TTL = 30 * 60 * 1000;
 const META_TTL = 30 * 60 * 1000;
-const EP_TTL = 15 * 60 * 1000;
+const PB_TTL = 15 * 60 * 1000;
 const _catCache = new Map();
 const _metaCache = new Map();
-const _epCache = new Map();
+const _pbCache = new Map();
 const _inflight = new Map();
 
 function trimMap(m, max) {
@@ -72,17 +91,30 @@ function stripTags(s) {
 
 function absUrl(raw) {
   const s = decodeHtml(String(raw || '').trim());
-  if (!s) return '';
-  if (s.startsWith('/_next/image')) {
-    try {
-      const u = new URL(s, BASE_URL);
-      const inner = u.searchParams.get('url');
-      if (inner) return absUrl(inner);
-    } catch { /* fall through */ }
-  }
+  if (!s || /^data:/i.test(s) || /cover-placeholder/i.test(s)) return '';
   if (/^https?:\/\//i.test(s)) return s;
   if (s.startsWith('//')) return `https:${s}`;
   return `${BASE_URL}${s.startsWith('/') ? '' : '/'}${s}`;
+}
+
+function imgProxyUrl(rawUrl, origin) {
+  const u = absUrl(rawUrl);
+  if (!u) return '';
+  const tok = Buffer.from(u, 'utf8').toString('base64url');
+  const base = origin ? String(origin).replace(/\/+$/, '') : '';
+  return `${base}/hg/img/${tok}.jpg`;
+}
+
+function encTok(obj) {
+  return Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+}
+
+function decTok(tok) {
+  try {
+    return JSON.parse(Buffer.from(String(tok || ''), 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
 }
 
 function dedupe(key, fn) {
@@ -108,405 +140,616 @@ async function fetchHtml(pathOrUrl, timeoutMs = 8000) {
   return res.text();
 }
 
-function extractNextF(html) {
-  const chunks = [];
-  const re = /self\.__next_f\.push\(\[1,"([\s\S]*?)"\]\)/g;
-  let m;
-  while ((m = re.exec(String(html || ''))) !== null) {
-    try {
-      chunks.push(JSON.parse(`"${m[1]}"`));
-    } catch { /* ignore chunk parse errors */ }
-  }
-  return chunks.join('\n');
-}
-
-function extractJsonObjectAt(text, startIdx) {
-  const start = text.indexOf('{', startIdx);
-  if (start < 0) return null;
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i];
-    if (inStr) {
-      if (esc) { esc = false; continue; }
-      if (ch === '\\') { esc = true; continue; }
-      if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') { inStr = true; continue; }
-    if (ch === '{') depth++;
-    else if (ch === '}') {
-      depth--;
-      if (depth === 0) {
-        try {
-          return JSON.parse(text.slice(start, i + 1));
-        } catch {
-          return null;
-        }
-      }
-    }
-  }
-  return null;
-}
-
-function parseCatalogCards(html) {
+function extractCategoriesFromHtml(html) {
   const out = [];
-  const seen = new Set();
-  const s = String(html || '');
+  const seenPath = new Set();
+  const add = (path, label) => {
+    const p = String(path || '').trim();
+    const l = stripTags(label);
+    if (!p || !l || l.length > 72 || /^(?:more|view all|all|topics)$/i.test(l)) return;
+    if (/\/page\/\d+/i.test(p)) return;
+    if (seenPath.has(p)) return;
+    seenPath.add(p);
+    out.push({ name: l, path: p });
+  };
 
-  // Primary: <article class="hg-poster ... data-drama-card="169029"> ... </article>
-  const artRe = /<article\b[^>]*data-drama-card="(\d+)"[^>]*>([\s\S]*?)<\/article>/gi;
+  // Sections & tags discovered from live HTML
+  const linkRe = /<a\b[^>]*href="(\/en\/(?:original|ai-duanju|ai-manju|ranks\/hot|recommend|tag\/[a-z0-9_-]+)\/)"[^>]*>([\s\S]{0,400}?)<\/a>/gi;
   let m;
-  while ((m = artRe.exec(s)) !== null) {
-    const id = m[1];
-    if (!id || seen.has(id)) continue;
-    const body = m[2];
-    const titleM = /<h3[^>]*class="[^"]*hg-poster__title[^"]*"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i.exec(body)
-      || /aria-label="([^"]+)"/i.exec(body);
-    const title = stripTags(titleM ? titleM[1] : '');
-    if (!title) continue;
-    const imgM = /<img[^>]+src="([^"]+)"/i.exec(body) || /<img[^>]+srcSet="([^"\s]+)/i.exec(body);
-    const poster = imgM ? absUrl(imgM[1]) : `${BASE_URL}/covers/d/${id}.jpg`;
-    const hookM = /<p[^>]*class="[^"]*hg-poster__hook[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(body);
-    const metaM = /<p[^>]*class="[^"]*hg-poster__meta[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(body);
-    const epM = /<span[^>]*class="[^"]*hg-drama-card__episode[^"]*"[^>]*>([\s\S]*?)<\/span>/i.exec(body);
-    const hook = stripTags(hookM ? hookM[1] : '');
-    const metaLine = stripTags(metaM ? metaM[1] : '');
-    const epLine = stripTags(epM ? epM[1] : '');
-    seen.add(id);
-    out.push({
-      id: `hg:${id}`,
-      type: 'series',
-      name: title,
-      poster: poster || undefined,
-      background: poster || undefined,
-      posterShape: 'poster',
-      description: [metaLine, hook].filter(Boolean).join(' — ').slice(0, 500) || undefined,
-      releaseInfo: epLine || undefined,
-    });
+  while ((m = linkRe.exec(String(html || ''))) !== null) {
+    const href = m[1];
+    let inner = m[2];
+    const titleM = /class="[^"]*(?:title|name|label)[^"]*"[^>]*>([\s\S]*?)<\//i.exec(inner);
+    if (titleM) inner = titleM[1];
+    else inner = inner.replace(/<span[^>]*class="[^"]*(?:count|num|heat|badge)[^"]*"[^>]*>[\s\S]*?<\/span>/gi, ' ');
+    add(href, inner);
   }
 
-  // Fallback: JSON-LD ItemList + detail links if article markup absent (e.g. compact lists)
-  if (!out.length) {
-    const ldRe = /"@type":"ListItem"[^}]*"name":"([^"]+)"[^}]*"url":"https?:\/\/[^"]*\/en\/detail\/(\d+)\/"/g;
-    while ((m = ldRe.exec(s)) !== null) {
-      const title = stripTags(m[1]);
-      const id = m[2];
-      if (!id || !title || seen.has(id)) continue;
-      seen.add(id);
-      const poster = `${BASE_URL}/covers/d/${id}.jpg`;
-      out.push({
-        id: `hg:${id}`,
-        type: 'series',
-        name: title,
-        poster,
-        background: poster,
-        posterShape: 'poster',
-      });
-    }
+  // Topics (<a class="hg-topic-card" href="/en/topics/<slug>/"> ... <h2 class="hg-topic-card__title">... )
+  const topicRe = /<a\b[^>]*href="(\/en\/topics\/[a-z0-9_-]+\/)"[^>]*>([\s\S]{0,1800}?)<\/a>/gi;
+  while ((m = topicRe.exec(String(html || ''))) !== null) {
+    const href = m[1];
+    const inner = m[2];
+    const tM = /class="[^"]*title[^"]*"[^>]*>([\s\S]*?)<\//i.exec(inner)
+      || /<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/i.exec(inner)
+      || /\balt="([^"]+)"/i.exec(inner);
+    if (tM && tM[1]) add(href, tM[1]);
   }
-
   return out;
 }
 
-function normLang(srclang, label) {
-  const raw = String(srclang || '').trim().toLowerCase();
-  if (LANG_MAP[raw]) return LANG_MAP[raw];
-  const base = raw.split(/[-_]/)[0];
-  if (LANG_MAP[base]) return LANG_MAP[base];
-  const l = String(label || '').trim().toLowerCase();
-  if (l.includes('english')) return 'eng';
-  if (l.includes('中文') || l.includes('chinese')) return 'zho';
-  if (l.includes('日本語') || l.includes('japanese')) return 'jpn';
-  if (l.includes('español') || l.includes('spanish')) return 'spa';
-  if (l.includes('indones')) return 'ind';
-  if (l.includes('рус') || l.includes('russian')) return 'rus';
-  if (l.includes('العرب') || l.includes('arabic')) return 'ara';
-  if (l.includes('fran') || l.includes('french')) return 'fra';
-  if (l.includes('portug')) return 'por';
-  if (l.includes('tiếng') || l.includes('viet')) return 'vie';
-  if (l.includes('ไทย') || l.includes('thai')) return 'tha';
-  return /^[a-z]{3}$/.test(base) ? base : 'und';
-}
-
-function parseDramaAndPlayerFromHtml(html, dramaId, epNum = 1) {
-  const joined = extractNextF(html);
-  let drama = null;
-  const dIdx = joined.indexOf('"drama":{');
-  if (dIdx >= 0) {
-    drama = extractJsonObjectAt(joined, dIdx + 8);
-  }
-  if (!drama) {
-    const idIdx = joined.indexOf(`"id":"${dramaId}"`);
-    if (idIdx >= 0) {
-      const brace = joined.lastIndexOf('{', idIdx);
-      if (brace >= 0) drama = extractJsonObjectAt(joined, brace);
-    }
-  }
-
-  // Extract playback src, backupSrc, and subtitles array from player props in __next_f
-  let src = '';
-  let backupSrc = '';
-  let subtitles = [];
-
-  const subIdx = joined.indexOf('"subtitles":[');
-  if (subIdx >= 0) {
-    const braceStart = joined.lastIndexOf('{', subIdx);
-    const obj = braceStart >= 0 ? extractJsonObjectAt(joined, braceStart) : null;
-    if (obj) {
-      if (obj.src) src = String(obj.src);
-      if (obj.backupSrc) backupSrc = String(obj.backupSrc);
-      if (Array.isArray(obj.subtitles)) subtitles = obj.subtitles;
-    }
-  }
-
-  const epList = Array.isArray(drama && drama.episodeList) ? drama.episodeList : [];
-  const epObj = epList.find((x) => Number(x && x.n) === Number(epNum));
-  if ((!src || /\/trailers\//i.test(src)) && epObj && epObj.video && !/\/trailers\//i.test(epObj.video)) {
-    src = String(epObj.video);
-  }
-  if ((!src || /\/trailers\//i.test(src)) && drama && drama.video && !/\/trailers\//i.test(drama.video) && Number(epNum) <= 1) {
-    src = String(drama.video);
-  }
-  if (!src && backupSrc) {
-    src = String(backupSrc).replace(/^https:\/\/huangguo\.chat\//i, 'https://media.huangguodrama.ai/');
-  }
-  if (!src) {
-    const m1 = /https:\/\/media\.huangguodrama\.ai\/motion\/drama-renditions\/[^"\\]+\.mp4/i.exec(joined);
-    if (m1) src = m1[0];
-  }
-  if (!backupSrc) {
-    const m2 = /https:\/\/huangguo\.chat\/motion\/drama-renditions\/[^"\\]+\.mp4/i.exec(joined);
-    if (m2) backupSrc = m2[0];
-  }
-  if (!backupSrc && src && /media\.huangguodrama\.ai\/motion\//i.test(src)) {
-    backupSrc = src.replace(/^https:\/\/media\.huangguodrama\.ai\//i, 'https://huangguo.chat/');
-  }
-  if (!subtitles.length) {
-    const arrM = /"subtitles":(\[[^\]]*\])/.exec(joined);
-    if (arrM) {
-      try { subtitles = JSON.parse(arrM[1]); } catch { /* ignore */ }
-    }
-  }
-
-  const normSubs = [];
-  const seenSub = new Set();
-  for (let i = 0; i < (subtitles || []).length; i++) {
-    const sub = subtitles[i];
-    if (!sub || !sub.src) continue;
-    const url = absUrl(sub.src);
-    if (!url || seenSub.has(url)) continue;
-    seenSub.add(url);
-    const lang = normLang(sub.srclang, sub.label);
-    normSubs.push({
-      id: `hg-${dramaId}-${String(sub.srclang || i).replace(/[^a-z0-9_-]/gi, '')}`,
-      lang,
-      label: String(sub.label || sub.srclang || lang),
-      url,
-    });
-  }
-
-  return { drama, src: absUrl(src), backupSrc: absUrl(backupSrc), subtitles: normSubs };
-}
-
-async function getCatalog(genre = '', search = '', skip = 0, timeoutMs = 8000) {
-  const q = String(search || '').trim();
-  const s = Math.max(0, Number(skip) || 0);
-  const gName = String(genre || '').trim();
-
-  if (q) {
-    const ck = `search|${q.toLowerCase()}|${s}`;
-    const hit = _catCache.get(ck);
-    if (hit && Date.now() - hit.ts < CAT_TTL) return hit.items;
-    return dedupe(ck, async () => {
-      const html = await fetchHtml(`/en/search/?keyword=${encodeURIComponent(q)}`, timeoutMs);
-      const items = parseCatalogCards(html);
-      const out = s > 0 ? items.slice(s, s + 36) : items.slice(0, 36);
-      trimMap(_catCache, 80);
-      _catCache.set(ck, { ts: Date.now(), items: out });
-      return out;
-    });
-  }
-
-  const cat = CATEGORIES.find((c) => c.name.toLowerCase() === gName.toLowerCase()) || CATEGORIES[0];
-  const page = Math.floor(s / 36) + 1;
-  const sep = cat.path.includes('?') ? '&' : '?';
-  const pagePath = page > 1 ? `${cat.path}${sep}page=${page}` : cat.path;
-  const ck = `cat|${pagePath}`;
-  const hit = _catCache.get(ck);
-  if (hit && Date.now() - hit.ts < CAT_TTL) {
-    const off = s % 36;
-    return hit.items.slice(off, off + 36);
-  }
-  return dedupe(ck, async () => {
-    const html = await fetchHtml(pagePath, timeoutMs);
-    const items = parseCatalogCards(html);
-    trimMap(_catCache, 80);
-    _catCache.set(ck, { ts: Date.now(), items });
-    const off = s % 36;
-    return items.slice(off, off + 36);
-  });
-}
-
-async function getMeta(rawId, timeoutMs = 8000) {
-  const dramaId = String(rawId || '').replace(/^hg:/i, '').split(':')[0].trim();
-  if (!/^\d+$/.test(dramaId)) return null;
-
-  const hit = _metaCache.get(dramaId);
-  if (hit && Date.now() - hit.ts < META_TTL) return hit.meta;
-
-  return dedupe(`meta|${dramaId}`, async () => {
-    let html = '';
+async function discoverCategories(force = false) {
+  const now = Date.now();
+  if (!force && _discoverAt && now - _discoverAt < DISCOVER_TTL) return _dynamicCategories;
+  if (_discoverFlight) return _discoverFlight;
+  _discoverFlight = (async () => {
     try {
-      html = await fetchHtml(`/en/video/${dramaId}/`, timeoutMs);
-    } catch {
-      html = await fetchHtml(`/en/detail/${dramaId}/`, timeoutMs);
-    }
-    const parsed = parseDramaAndPlayerFromHtml(html, dramaId, 1);
-    const d = parsed.drama || {};
-    const titleMatch = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html) || /<title>([\s\S]*?)<\/title>/i.exec(html);
-    const rawTitle = String(d.title || stripTags(titleMatch ? titleMatch[1] : '') || `Drama ${dramaId}`)
-      .replace(/\s*\|\s*Huangguo.*$/i, '')
-      .replace(/\s*-\s*Watch.*$/i, '')
-      .trim();
-    const poster = absUrl(d.cover || '') || `${BASE_URL}/covers/d/${dramaId}.jpg`;
-    const epList = Array.isArray(d.episodeList) && d.episodeList.length
-      ? d.episodeList
-      : Array.from({ length: Math.max(1, Number(d.episodes) || 1) }, (_, idx) => ({ n: idx + 1, title: `Episode ${idx + 1}` }));
-
-    const videos = epList.map((ep, idx) => {
-      const n = Number(ep.n) || (idx + 1);
-      const epThumb = ep.cover ? absUrl(ep.cover) : poster;
-      return {
-        id: `hg:${dramaId}:1:${n}`,
-        season: 1,
-        episode: n,
-        name: ep.title ? `E${n} • ${ep.title}` : `Episode ${n}`,
-        title: ep.title || `Episode ${n}`,
-        overview: ep.desc || undefined,
-        thumbnail: epThumb || undefined,
-        released: d.videoPublishedAt || '',
+      const pages = await Promise.allSettled([
+        fetchHtml('/en/', 6000),
+        fetchHtml('/en/topics/', 6000),
+        fetchHtml('/en/tag/dushi/', 6000),
+      ]);
+      const merged = [];
+      const seenPath = new Set();
+      const seenName = new Set();
+      const push = (cat) => {
+        if (!cat || !cat.path || !cat.name) return;
+        const pNorm = cat.path.toLowerCase();
+        const nNorm = cat.name.toLowerCase();
+        if (seenPath.has(pNorm) || seenName.has(nNorm)) return;
+        seenPath.add(pNorm);
+        seenName.add(nNorm);
+        merged.push({ name: cat.name, path: cat.path });
       };
-    });
+      for (const c of BASE_CATEGORIES) push(c);
+      for (const r of pages) {
+        if (r.status !== 'fulfilled' || !r.value) continue;
+        for (const c of extractCategoriesFromHtml(r.value)) push(c);
+      }
+      if (merged.length >= BASE_CATEGORIES.length) {
+        _dynamicCategories = merged.slice(0, 80);
+        _discoverAt = Date.now();
+      }
+    } catch {
+      _discoverAt = Date.now() - DISCOVER_TTL + 120000;
+    }
+    return _dynamicCategories;
+  })().finally(() => { _discoverFlight = null; });
+  return _discoverFlight;
+}
 
-    const meta = {
-      id: `hg:${dramaId}`,
+function getCategories() {
+  return _dynamicCategories;
+}
+
+function parseDramaCards(html, origin) {
+  const tracked = [];
+  const untracked = [];
+  const seen = new Set();
+  const s = String(html || '');
+  const parts = s.split(/<div\b[^>]*class="hg-drama-card"([^>]*)>/i);
+  for (let i = 1; i < parts.length; i += 2) {
+    const attrs = parts[i] || '';
+    const chunk = (parts[i + 1] || '').slice(0, 3600);
+    const idM = /data-track-item-id="(\d+)"/i.exec(attrs) || /href="\/en\/video\/(\d+)\/"/i.exec(chunk);
+    if (!idM) continue;
+    const id = idM[1];
+    if (seen.has(id)) continue;
+
+    const attrTitleM = /data-track-item-name="([^"]+)"/i.exec(attrs);
+    const titleM = /<(?:div|h[1-6])\s+class="hg-drama-card__title"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i.exec(chunk)
+      || /class="hg-drama-card__cover-link"[\s\S]{0,600}?\balt="([^"]+)"/i.exec(chunk);
+    const title = stripTags((titleM && titleM[1]) || (attrTitleM && attrTitleM[1]) || '');
+    if (!title) continue;
+
+    const imgM = /data-src="([^"]+)"/i.exec(chunk)
+      || /data-fallback-src="([^"]+)"/i.exec(chunk)
+      || /<img[^>]+src="([^"]*pic\.[^"]+)"/i.exec(chunk);
+    const rawPoster = imgM ? absUrl(imgM[1]) : '';
+    const poster = rawPoster ? imgProxyUrl(rawPoster, origin) : undefined;
+
+    const epM = /<span\s+class="hg-drama-card__episode"[^>]*>([\s\S]*?)<\/span>/i.exec(chunk);
+    const scoreM = /<span\s+class="hg-drama-card__score"[^>]*>([\s\S]*?)<\/span>/i.exec(chunk);
+    const tags = [...chunk.matchAll(/<a[^>]+class="hg-tag"[^>]*>([\s\S]*?)<\/a>/gi)]
+      .map((tm) => stripTags(tm[1]))
+      .filter(Boolean);
+
+    const epText = stripTags(epM ? epM[1] : '');
+    const scoreText = stripTags(scoreM ? scoreM[1] : '');
+    seen.add(id);
+    const item = {
+      id: `hg:${id}`,
       type: 'series',
-      name: rawTitle,
+      name: title,
       poster,
       background: poster,
       posterShape: 'poster',
-      description: String(d.desc || '').trim() || undefined,
-      imdbRating: d.score ? String(d.score) : undefined,
-      genres: Array.isArray(d.tags) ? d.tags.map(String) : undefined,
-      releaseInfo: videos.length ? `${videos.length} episodes` : undefined,
+      genres: tags.length ? tags : undefined,
+      imdbRating: /^\d+(?:\.\d+)?$/.test(scoreText) ? scoreText : undefined,
+      releaseInfo: epText || undefined,
+      description: [scoreText ? `Score ${scoreText}` : '', epText, tags.join(' · ')].filter(Boolean).join(' • ') || undefined,
+    };
+    if (/data-track-item-id=/i.test(attrs)) tracked.push(item);
+    else untracked.push(item);
+  }
+  return tracked.length ? tracked : untracked;
+}
+
+function buildPageUrl(basePath, page) {
+  if (page <= 1) return basePath;
+  const clean = basePath.endsWith('/') ? basePath : `${basePath}/`;
+  if (!/^\/en\/(?:tag|search\/video)\//i.test(clean)) return '';
+  return `${clean}page/${page}/`;
+}
+
+async function getCatalog(genre, search, skip = 0, timeoutMs = 8000, origin = '') {
+  await discoverCategories(false).catch(() => {});
+  const page = Math.floor(Math.max(0, Number(skip) || 0) / 24) + 1;
+  const q = String(search || '').trim();
+  const g = String(genre || '').trim();
+
+  let path;
+  if (q) {
+    const encQ = encodeURIComponent(q);
+    path = page > 1 ? `/en/search/video/${encQ}/page/${page}/` : `/en/search/video/${encQ}/`;
+  } else {
+    const cat = _dynamicCategories.find((c) => c.name.toLowerCase() === g.toLowerCase()) || _dynamicCategories[0];
+    path = buildPageUrl(cat.path, page);
+  }
+  if (!path) return [];
+
+  const ck = `${path}|${origin}`;
+  const hit = _catCache.get(ck);
+  if (hit && Date.now() - hit.at < CAT_TTL) return hit.items;
+
+  return dedupe(`cat:${ck}`, async () => {
+    let html = '';
+    try {
+      html = await fetchHtml(path, timeoutMs);
+    } catch (err) {
+      if (page > 1) return [];
+      throw err;
+    }
+    const items = parseDramaCards(html, origin);
+    if (items.length) {
+      trimMap(_catCache, 120);
+      _catCache.set(ck, { at: Date.now(), items });
+    }
+    return items;
+  });
+}
+
+function extractInitialData(html) {
+  const m = /id="videoInitialData"[^>]*>([\s\S]*?)<\/script>/i.exec(String(html || ''));
+  if (!m) return null;
+  try {
+    return JSON.parse(m[1]);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchPublicVideoJson(id, timeoutMs = 6000) {
+  try {
+    const res = await fetch(`${BASE_URL}/api/videos/${encodeURIComponent(id)}`, {
+      headers: {
+        'User-Agent': UA,
+        Accept: 'application/json',
+        Referer: `${BASE_URL}/en/video/${id}/`,
+      },
+      signal: AbortSignal.timeout(Math.max(2000, timeoutMs)),
+    });
+    if (!res.ok) return null;
+    const j = await res.json();
+    return (j && j.status === 1 && j.data) ? j.data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function getMeta(rawId, timeoutMs = 8000, origin = '') {
+  const id = String(rawId || '').replace(/^hg:/, '').split(':')[0];
+  if (!/^\d+$/.test(id)) return null;
+
+  const ck = `${id}|${origin}`;
+  const hit = _metaCache.get(ck);
+  if (hit && Date.now() - hit.at < META_TTL) return hit.meta;
+
+  return dedupe(`meta:${ck}`, async () => {
+    const [htmlRes, apiRes] = await Promise.allSettled([
+      fetchHtml(`/en/video/${id}/`, timeoutMs),
+      fetchPublicVideoJson(id, Math.min(5000, timeoutMs)),
+    ]);
+    const html = htmlRes.status === 'fulfilled' ? htmlRes.value : '';
+    const api = apiRes.status === 'fulfilled' ? apiRes.value : null;
+    const vid = extractInitialData(html) || {};
+
+    const h1M = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html);
+    const title = stripTags(vid.title || (h1M && h1M[1]) || (api && api.title) || '')
+      .replace(/\s+Ep\.?\s*\d+$/i, '')
+      .trim() || `Huangguo #${id}`;
+
+    const rawCover = absUrl(vid.coverSrc || vid.posterSrc || (api && api.cover) || '');
+    const poster = rawCover ? imgProxyUrl(rawCover, origin) : undefined;
+    const tags = Array.isArray(vid.tags) && vid.tags.length
+      ? vid.tags.map((t) => stripTags(t)).filter(Boolean)
+      : (Array.isArray(api && api.tags) ? api.tags.map((t) => stripTags(t)).filter(Boolean) : []);
+
+    const desc = stripTags(vid.description || (api && api.description) || '');
+    const epNums = new Set();
+    if (vid.trackingEpisodes && typeof vid.trackingEpisodes === 'object') {
+      for (const k of Object.keys(vid.trackingEpisodes)) {
+        const n = Number(vid.trackingEpisodes[k]?.episode || k);
+        if (n > 0) epNums.add(n);
+      }
+    }
+    if (Array.isArray(api && api.episodes)) {
+      for (const ep of api.episodes) {
+        const n = Number(ep && (ep.ep_num || ep.ep || ep.episode));
+        if (n > 0) epNums.add(n);
+      }
+    }
+    const maxEp = Math.max(1, Number(api && api.episode_count) || 0, ...epNums);
+    const epSyn = (vid.episodeSynopses && typeof vid.episodeSynopses === 'object') ? vid.episodeSynopses : {};
+    const apiEps = new Map();
+    if (Array.isArray(api && api.episodes)) {
+      for (const ep of api.episodes) {
+        const n = Number(ep && (ep.ep_num || ep.ep));
+        if (n > 0) apiEps.set(n, ep);
+      }
+    }
+
+    const videos = [];
+    for (let ep = 1; ep <= maxEp; ep++) {
+      const aep = apiEps.get(ep);
+      const ov = stripTags(epSyn[String(ep)] || (aep && aep.title && !/^第\d+集$/.test(aep.title) ? aep.title : '') || '');
+      videos.push({
+        id: `hg:${id}:1:${ep}`,
+        title: `Episode ${ep}`,
+        season: 1,
+        episode: ep,
+        overview: ov || undefined,
+        thumbnail: poster,
+      });
+    }
+
+    const meta = {
+      id: `hg:${id}`,
+      type: 'series',
+      name: title,
+      poster,
+      background: poster,
+      posterShape: 'poster',
+      description: desc || undefined,
+      genres: tags.length ? tags : undefined,
       videos,
     };
-
-    trimMap(_metaCache, 120);
-    _metaCache.set(dramaId, { ts: Date.now(), meta });
+    trimMap(_metaCache, 250);
+    _metaCache.set(ck, { at: Date.now(), meta });
     return meta;
   });
 }
 
-async function resolveEpisode(rawId, season = 1, ep = 1, timeoutMs = 8000) {
-  const parts = String(rawId || '').replace(/^hg:/i, '').split(':');
-  const dramaId = String(parts[0] || '').trim();
-  const epNum = Math.max(1, Number(ep || parts[2] || parts[1] || 1) || 1);
-  if (!/^\d+$/.test(dramaId)) return null;
-
-  const ck = `${dramaId}:${epNum}`;
-  const hit = _epCache.get(ck);
-  if (hit && Date.now() - hit.ts < EP_TTL) return hit.data;
-
-  return dedupe(`ep|${ck}`, async () => {
-    const path = epNum <= 1 ? `/en/video/${dramaId}/` : `/en/video/${dramaId}/ep-${epNum}/`;
-    const html = await fetchHtml(path, timeoutMs);
-    const parsed = parseDramaAndPlayerFromHtml(html, dramaId, epNum);
-    const d = parsed.drama || {};
-    let title = String(d.title || '').trim();
-    if (!title) {
-      const m = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html) || /<title>([\s\S]*?)<\/title>/i.exec(html);
-      title = stripTags(m ? m[1] : '').replace(/\s*\|\s*Huangguo.*$/i, '').trim() || `Drama ${dramaId}`;
-    }
-    const epItem = Array.isArray(d.episodeList) ? d.episodeList.find((x) => Number(x.n) === epNum) : null;
-    const epTitle = epItem && epItem.title ? String(epItem.title).trim() : '';
-
-    const data = {
-      dramaId,
-      title,
-      epNum,
-      epTitle,
-      src: parsed.src,
-      backupSrc: parsed.backupSrc,
-      subtitles: parsed.subtitles,
-    };
-    trimMap(_epCache, 200);
-    _epCache.set(ck, { ts: Date.now(), data });
-    return data;
+async function edgeCall(scope, method, reqPath, bodyObj = null, timeoutMs = 6500) {
+  const pair = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  const clientPub = Buffer.from(await subtle.exportKey('raw', pair.publicKey)).toString('base64url');
+  const helloRes = await fetch(`${BASE_URL}/api/${scope}/request`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': UA,
+      Referer: `${BASE_URL}/en/`,
+    },
+    body: JSON.stringify({ v: 1, type: 'hello', client_pub: clientPub }),
+    signal: AbortSignal.timeout(Math.max(2500, timeoutMs)),
   });
+  if (!helloRes.ok) throw new Error(`hg-edge-hello-${helloRes.status}`);
+  const hello = await helloRes.json();
+  if (!hello || !hello.server_pub || !hello.salt || !hello.sid) {
+    throw new Error('hg-edge-hello-invalid');
+  }
+
+  const srvPub = await subtle.importKey(
+    'raw',
+    Buffer.from(hello.server_pub, 'base64url'),
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    []
+  );
+  const shared = await subtle.deriveBits({ name: 'ECDH', public: srvPub }, pair.privateKey, 256);
+  const hkdf = await subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
+  const salt = Buffer.from(hello.salt, 'base64url');
+  const info = ['dx150-edge-v1', scope, hello.site, hello.kid, hello.sid].join('\n');
+  const [reqKey, resKey] = await Promise.all([
+    subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: Buffer.from(`${info}\nreq`) }, hkdf, { name: 'AES-GCM', length: 256 }, false, ['encrypt']),
+    subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: Buffer.from(`${info}\nres`) }, hkdf, { name: 'AES-GCM', length: 256 }, false, ['decrypt']),
+  ]);
+
+  const seq = 1;
+  const ts = hello.server_time;
+  const iv = Buffer.alloc(12);
+  iv.writeUInt32BE(seq, 8);
+  const bodyStr = bodyObj ? JSON.stringify(bodyObj) : '';
+  const pkt = {
+    request: {
+      method,
+      path: reqPath,
+      body: bodyStr ? Buffer.from(bodyStr, 'utf8').toString('base64') : '',
+      content_type: bodyStr ? 'application/json' : '',
+    },
+  };
+  const ct = await subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: Buffer.from([info, 'req', seq, ts].join('\n')) },
+    reqKey,
+    Buffer.from(JSON.stringify(pkt), 'utf8')
+  );
+  const callRes = await fetch(`${BASE_URL}/api/${scope}/request`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': UA,
+      Referer: `${BASE_URL}/en/`,
+    },
+    body: JSON.stringify({
+      v: 1,
+      type: 'call',
+      kid: hello.kid,
+      sid: hello.sid,
+      seq,
+      ts,
+      ciphertext: Buffer.from(ct).toString('base64url'),
+    }),
+    signal: AbortSignal.timeout(Math.max(2500, timeoutMs)),
+  });
+  if (!callRes.ok) throw new Error(`hg-edge-call-${callRes.status}`);
+  const result = await callRes.json();
+  if (!result || !result.ciphertext) throw new Error('hg-edge-call-empty');
+
+  const pt = await subtle.decrypt(
+    { name: 'AES-GCM', iv, additionalData: Buffer.from([info, 'res', seq, ts].join('\n')) },
+    resKey,
+    Buffer.from(result.ciphertext, 'base64url')
+  );
+  const inner = JSON.parse(Buffer.from(pt).toString('utf8'));
+  const decoded = inner.body ? Buffer.from(inner.body, 'base64').toString('utf8') : '';
+  return { status: inner.status, headers: inner.headers || {}, body: decoded };
 }
 
-async function getStreams(rawId, season = 1, ep = 1, timeoutMs = 8000) {
-  const data = await resolveEpisode(rawId, season, ep, timeoutMs).catch(() => null);
-  if (!data) return [];
-
-  const epLine = `\u29e0 S1E${data.epNum}${data.epTitle ? ` \u2022 ${data.epTitle}` : ''}`;
-  const subs = data.subtitles.map((s) => ({ id: s.id, lang: s.lang, url: s.url }));
+function extractRealSubtitles(payload, vidData) {
   const out = [];
-
-  const pushCard = (url, srvLabel) => {
-    if (!url || !/^https?:\/\//i.test(url)) return;
-    const desc = `\u29c9 ${data.title} |\n ${epLine}\n \u2318 Huangguo \u2317 Original \u2022 ${srvLabel}`;
+  const seen = new Set();
+  const add = (url, langRaw, idx) => {
+    const u = absUrl(url);
+    if (!u || seen.has(u) || !/\.(?:vtt|srt|ass)(?:\?|$)/i.test(u)) return;
+    seen.add(u);
+    const code = String(langRaw || 'en').toLowerCase().split(/[-_]/)[0];
     out.push({
-      name: '\u25a5 720 \u25a5',
-      title: desc,
-      description: desc,
-      quality: '720',
-      url,
-      _src: 'Huangguo',
-      _srv: srvLabel,
-      bingeGroup: `hg|${data.dramaId}|${srvLabel}`,
-      behaviorHints: {
-        notWebReady: false,
-        isBingeable: true,
-        filename: `huangguo-${data.dramaId}-e${data.epNum}.mp4`,
-        proxyHeaders: {
-          request: {
-            'User-Agent': UA,
-            Referer: `${BASE_URL}/en/`,
-          },
-        },
-      },
-      headers: {
-        'User-Agent': UA,
-        Referer: `${BASE_URL}/en/`,
-      },
-      ...(subs.length ? { subtitles: subs } : {}),
+      id: `hg-sub-${idx}`,
+      lang: LANG_MAP[code] || (code.length === 3 ? code : 'eng'),
+      url: u,
     });
   };
-
-  pushCard(data.src, 'Primary');
-  if (data.backupSrc && data.backupSrc !== data.src) {
-    pushCard(data.backupSrc, 'Backup');
+  for (const list of [payload && payload.subtitles, payload && payload.tracks, payload && payload.captions, vidData && vidData.subtitles]) {
+    if (!Array.isArray(list)) continue;
+    list.forEach((s, i) => {
+      if (s && (s.url || s.file || s.src)) add(s.url || s.file || s.src, s.lang || s.language || s.srclang || s.label, i);
+    });
   }
   return out;
 }
 
-async function getSubtitles(rawId, season = 1, ep = 1, timeoutMs = 8000) {
-  const data = await resolveEpisode(rawId, season, ep, timeoutMs).catch(() => null);
-  if (!data || !Array.isArray(data.subtitles)) return [];
-  return data.subtitles.map((s) => ({ id: s.id, lang: s.lang, url: s.url }));
+async function resolvePlayback(id, ep, timeoutMs = 8000) {
+  const nEp = Math.max(1, Number(ep) || 1);
+  const ck = `${id}:${nEp}`;
+  const hit = _pbCache.get(ck);
+  if (hit && Date.now() - hit.at < PB_TTL) return hit.data;
+
+  return dedupe(`pb:${ck}`, async () => {
+    let pb = null;
+    try {
+      const res = await edgeCall('playback', 'POST', `/api/videos/${id}/episodes/${nEp}/playback`, {}, timeoutMs);
+      const j = JSON.parse(res.body || '{}');
+      if (j && j.status === 1 && j.data && j.data.streams) pb = j.data;
+    } catch { /* fallback below */ }
+
+    if (!pb && nEp === 1) {
+      try {
+        const res = await edgeCall('playback', 'POST', `/api/videos/${id}/playback`, {}, timeoutMs);
+        const j = JSON.parse(res.body || '{}');
+        if (j && j.status === 1 && j.data && j.data.streams) pb = j.data;
+      } catch { /* ignore */ }
+    }
+
+    if (!pb) return null;
+    trimMap(_pbCache, 300);
+    _pbCache.set(ck, { at: Date.now(), data: pb });
+    return pb;
+  });
+}
+
+async function getStreams(rawId, season = 1, episode = 1, timeoutMs = 8000, origin = '') {
+  const parts = String(rawId || '').replace(/^hg:/, '').split(':');
+  const id = parts[0];
+  if (!/^\d+$/.test(id)) return [];
+  const ep = parts.length >= 3 ? Number(parts[2]) || 1 : (parts.length === 2 ? Number(parts[1]) || 1 : (Number(episode) || 1));
+
+  const [meta, pb] = await Promise.all([
+    getMeta(id, Math.min(4500, timeoutMs), origin).catch(() => null),
+    resolvePlayback(id, ep, timeoutMs),
+  ]);
+  if (!pb || !pb.streams) return [];
+
+  const showTitle = (meta && meta.name) || `Huangguo #${id}`;
+  const subs = extractRealSubtitles(pb, null);
+  const cdn = pb.cdn || {};
+  const m3u8Headers = { 'User-Agent': UA, Referer: `${BASE_URL}/en/video/${id}/` };
+  if (cdn.authKey && cdn.authValue) m3u8Headers[cdn.authKey] = cdn.authValue;
+  if (cdn.app) m3u8Headers['x-cdn-app'] = String(cdn.app);
+
+  const candidates = [];
+  if (pb.streams.main && /^https?:\/\//i.test(pb.streams.main)) {
+    candidates.push({ url: pb.streams.main, tag: 'Main', quality: '1080' });
+  }
+  if (pb.streams.hevc && /^https?:\/\//i.test(pb.streams.hevc) && pb.streams.hevc !== pb.streams.main) {
+    candidates.push({ url: pb.streams.hevc, tag: 'HEVC', quality: '1080' });
+  }
+
+  return candidates.map((c) => {
+    const playUrl = origin
+      ? `${String(origin).replace(/\/+$/, '')}/hg/m3u8/${encTok({ u: c.url, h: m3u8Headers })}.m3u8`
+      : c.url;
+    const desc = `⧉ ${showTitle}\n ⏣ S1E${ep}\n ⌘ HuangguoAI ⌗ Chinese · ${c.tag}`;
+    const card = {
+      name: `▥ ${c.quality} ▥`,
+      title: desc,
+      description: desc,
+      url: playUrl,
+      headers: origin ? { 'User-Agent': UA } : m3u8Headers,
+      behaviorHints: {
+        notWebReady: false,
+        isBingeable: true,
+        filename: `huangguo-${id}-ep${ep}.m3u8`,
+        ...(!origin ? { proxyHeaders: { request: m3u8Headers } } : {}),
+      },
+      bingeGroup: `hg|${id}|${c.tag.toLowerCase()}`,
+    };
+    if (subs.length) card.subtitles = subs;
+    return card;
+  });
+}
+
+async function getSubtitles(rawId, season = 1, episode = 1, timeoutMs = 8000) {
+  const parts = String(rawId || '').replace(/^hg:/, '').split(':');
+  const id = parts[0];
+  if (!/^\d+$/.test(id)) return [];
+  const ep = parts.length >= 3 ? Number(parts[2]) || 1 : (parts.length === 2 ? Number(parts[1]) || 1 : (Number(episode) || 1));
+  const pb = await resolvePlayback(id, ep, timeoutMs).catch(() => null);
+  return extractRealSubtitles(pb, null);
+}
+
+function decryptCover(buf) {
+  if (!buf || buf.length < 16) return { buf, ct: 'image/jpeg' };
+  const sniff = (b) => {
+    if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+    if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+    if (b.length >= 12 && b.subarray(0, 4).toString('ascii') === 'RIFF' && b.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+    return '';
+  };
+  const directCt = sniff(buf);
+  if (directCt) return { buf, ct: directCt };
+  try {
+    const d = crypto.createDecipheriv('aes-128-cbc', IMG_KEY, IMG_IV);
+    const out = Buffer.concat([d.update(buf), d.final()]);
+    const ct = sniff(out) || 'image/jpeg';
+    return { buf: out, ct };
+  } catch {
+    return { buf, ct: 'image/jpeg' };
+  }
+}
+
+async function handleImageProxy(req, res, tok) {
+  let target = '';
+  try {
+    target = Buffer.from(String(tok || '').replace(/\.[^.]+$/, ''), 'base64url').toString('utf8');
+  } catch {
+    target = '';
+  }
+  if (!/^https?:\/\//i.test(target)) {
+    res.writeHead(400);
+    return res.end('bad-image-token');
+  }
+  try {
+    const r = await fetch(target, {
+      headers: { 'User-Agent': UA, Referer: `${BASE_URL}/en/` },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!r.ok) {
+      res.writeHead(r.status || 502);
+      return res.end('img-upstream-' + r.status);
+    }
+    const raw = Buffer.from(await r.arrayBuffer());
+    const dec = decryptCover(raw);
+    res.writeHead(200, {
+      'Content-Type': dec.ct,
+      'Content-Length': dec.buf.length,
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'public, max-age=3600',
+    });
+    return req.method === 'HEAD' ? res.end() : res.end(dec.buf);
+  } catch {
+    res.writeHead(502);
+    return res.end('img-proxy-error');
+  }
+}
+
+async function handleM3u8Proxy(req, res, tok, origin) {
+  const t = decTok(String(tok || '').replace(/\.m3u8$/i, ''));
+  if (!t || !t.u || !/^https?:\/\//i.test(t.u)) {
+    res.writeHead(400);
+    return res.end('bad-m3u8-token');
+  }
+  if (req.method === 'HEAD') {
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.apple.mpegurl',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+    });
+    return res.end();
+  }
+  try {
+    const hdrs = Object.assign({ 'User-Agent': UA, Referer: `${BASE_URL}/en/` }, t.h && typeof t.h === 'object' ? t.h : {});
+    const r = await fetch(t.u, { headers: hdrs, redirect: 'follow', signal: AbortSignal.timeout(7500) });
+    if (!r.ok) {
+      res.writeHead(r.status || 502);
+      return res.end('m3u8-upstream-' + r.status);
+    }
+    const txt = await r.text();
+    if (!txt || !txt.includes('#EXTM3U')) {
+      res.writeHead(502);
+      return res.end('invalid-m3u8');
+    }
+    const base = r.url || t.u;
+    const isMaster = !/#EXTINF:/i.test(txt) && /#EXT-X-(?:STREAM-INF|MEDIA:|I-FRAME-STREAM-INF)/i.test(txt);
+    const abs = (line) => { try { return new URL(line, base).href; } catch { return line; } };
+    const out = txt.split('\n').map((rawLine) => {
+      const line = rawLine.trim();
+      if (!line) return '';
+      if (line.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/gi, (_, uri) => {
+          const u2 = abs(uri);
+          if (isMaster && /#EXT-X-(?:MEDIA|I-FRAME-STREAM-INF)/i.test(line)) {
+            return `URI="${origin}/hg/m3u8/${encTok({ u: u2, h: t.h })}.m3u8"`;
+          }
+          return `URI="${u2}"`;
+        });
+      }
+      const u2 = abs(line);
+      return isMaster ? `${origin}/hg/m3u8/${encTok({ u: u2, h: t.h })}.m3u8` : u2;
+    }).filter(Boolean).join('\n') + '\n';
+
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.apple.mpegurl',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+    });
+    return res.end(out);
+  } catch {
+    res.writeHead(502);
+    return res.end('m3u8-proxy-error');
+  }
 }
 
 module.exports = {
-  CATEGORIES,
+  BASE_URL,
+  get CATEGORIES() { return _dynamicCategories; },
+  getCategories,
+  discoverCategories,
+  parseDramaCards,
+  decryptCover,
   getCatalog,
   getMeta,
   getStreams,
   getSubtitles,
-  parseCatalogCards,
-  parseDramaAndPlayerFromHtml,
-  normLang,
+  handleImageProxy,
+  handleM3u8Proxy,
 };

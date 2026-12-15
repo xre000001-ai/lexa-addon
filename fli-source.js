@@ -276,7 +276,17 @@ async function fliDirectFetch(url, rawOpts = {}, validate = null) {
 
 async function fliFetchWithFallback(url, rawOpts = {}, poolOpts = {}) {
   const st = fliPool.poolStatus ? fliPool.poolStatus() : { goodCount: 0 };
-  if (st.goodCount > 0 && poolOpts.preferPx !== 'direct') {
+  if (poolOpts.preferPx === 'direct') {
+    try {
+      return await fliDirectFetch(url, rawOpts, poolOpts.validate);
+    } catch (err) {
+      if (st.goodCount > 0) {
+        return fliPool.fetchViaPool(url, rawOpts, { ...poolOpts, preferPx: undefined });
+      }
+      throw err;
+    }
+  }
+  if (st.goodCount > 0) {
     try {
       return await fliPool.fetchViaPool(url, rawOpts, poolOpts);
     } catch (_) { /* fall back to direct */ }
@@ -508,12 +518,12 @@ async function handleFliPlay(req, res, urlObj, publicBaseUrl) {
         try {
           const up = await fliFetchWithFallback(mUrl, {
             headers: { Referer: `${ref}/`, Origin: ref },
-            timeoutMs: 3200,
+            timeoutMs: 4200,
           }, {
             hedges: 3,
-            maxRetries: 6,
+            maxRetries: 8,
             preferPx: data.px,
-            validate: (r) => Boolean(r && (r.status === 503 || r.status === 404 || (r.status === 200 && r.body && r.body.toString('utf8').includes('#EXTM3U')))),
+            validate: (r) => Boolean(r && r.status === 200 && r.body && r.body.toString('utf8').includes('#EXTM3U')),
           });
           if (up && up.status === 200 && up.body && up.body.toString('utf8').includes('#EXTM3U')) {
             txt = up.body.toString('utf8');
