@@ -6,6 +6,7 @@ const { evalPassTxt, parseMasterVariants, buildSingleVariantMaster, rewriteCnoM3
 const { hiQuality, extractLangs, toDirectHostUrl } = require('./vega-source');
 const { rewriteFliM3u8 } = require('./fli-source');
 const hg = require('./huangguo-source');
+const hm = require('./hentaimama-source');
 const { parseStremioId, resolveMetaFast } = require('./tmdb');
 
 async function runUnitTests() {
@@ -232,11 +233,14 @@ async function runLiveE2E() {
     assert.ok(!vgTv.some((s) => /10\s*gbps/i.test(String(s._srv || s.title || ''))), 'Expected no 10Gbps VegaMovies TV streams');
     for (const s of tv.streams) assertPhoenixCardFormat(s, true);
 
-    // 4. Test Huangguo Drama (huangguoai.com/en/) catalog, meta, stream, and decrypted poster HTTP routes!
+    // 4. Test Huangguo Drama (huangguoai.com/en/) catalog, rankings, meta, stream, and decrypted poster HTTP routes!
     const hgMan = await fetch(`${base}/manifest.json`).then((r) => r.json());
     assert.ok(hgMan.catalogs.some((c) => c.id === 'huangguo'), 'Manifest missing huangguo catalog');
+    assert.ok(hgMan.catalogs.some((c) => c.id === 'hentaimama'), 'Manifest missing hentaimama catalog');
     const hgCat = await fetch(`${base}/catalog/series/huangguo/genre=Urban.json`).then((r) => r.json());
-    assert.ok(Array.isArray(hgCat.metas) && hgCat.metas.length >= 10, 'Expected >=10 Urban dramas');
+    assert.ok(Array.isArray(hgCat.metas) && hgCat.metas.length >= 40, `Expected >=40 Urban dramas (2 pages), got ${hgCat.metas.length}`);
+    const hgHot = await fetch(`${base}/catalog/series/huangguo/genre=Hot%20Rankings.json`).then((r) => r.json());
+    assert.ok(Array.isArray(hgHot.metas) && hgHot.metas.length >= 20, `Expected >=20 Hot Rankings dramas, got ${hgHot.metas.length}`);
     const hgSearch = await fetch(`${base}/catalog/series/huangguo/search=wolf.json`).then((r) => r.json());
     assert.ok(Array.isArray(hgSearch.metas) && hgSearch.metas.length >= 1, 'Expected search results for wolf');
     const sampleId = hgCat.metas[0].id;
@@ -251,7 +255,25 @@ async function runLiveE2E() {
     assertPhoenixCardFormat(hgStr.streams[0], true);
     const hgM3u8 = await fetch(hgStr.streams[0].url).then((r) => r.text());
     assert.ok(hgM3u8.includes('#EXTM3U'), 'Expected valid proxied m3u8 playlist');
-    console.log(`Huangguo Drama E2E verified: cat=${hgCat.metas.length}, search=${hgSearch.metas.length}, eps=${hgMeta.meta.videos.length}, streams=${hgStr.streams.length}, genres=${hgMan.catalogs[0].extra[0].options.length}`);
+    console.log(`Huangguo Drama E2E verified: urban=${hgCat.metas.length}, hot=${hgHot.metas.length}, search=${hgSearch.metas.length}, eps=${hgMeta.meta.videos.length}, streams=${hgStr.streams.length}, genres=${hgMan.catalogs[0].extra[0].options.length}`);
+
+    // 5. Test HentaiMama (hentaimama.io) catalog, genre, search, meta, and live HLS/MP4 stream extraction!
+    const hmCat = await fetch(`${base}/catalog/series/hentaimama/genre=Uncensored.json`).then((r) => r.json());
+    assert.ok(Array.isArray(hmCat.metas) && hmCat.metas.length >= 15, `Expected >=15 Uncensored HentaiMama series, got ${hmCat.metas.length}`);
+    const hmSearch = await fetch(`${base}/catalog/series/hentaimama/search=shitai.json`).then((r) => r.json());
+    assert.ok(Array.isArray(hmSearch.metas) && hmSearch.metas.length >= 1, 'Expected HentaiMama search results');
+    const hmId = hmSearch.metas[0].id;
+    const hmMeta = await fetch(`${base}/meta/series/${encodeURIComponent(hmId)}.json`).then((r) => r.json());
+    assert.ok(hmMeta.meta && Array.isArray(hmMeta.meta.videos) && hmMeta.meta.videos.length >= 1, 'Expected HentaiMama episode list');
+    const hmStr = await fetch(`${base}/stream/series/${encodeURIComponent(hmMeta.meta.videos[0].id)}.json`).then((r) => r.json());
+    assert.ok(Array.isArray(hmStr.streams) && hmStr.streams.length >= 1, 'Expected >=1 live HentaiMama stream');
+    for (const s of hmStr.streams) assertPhoenixCardFormat(s, true);
+    const hmHls = hmStr.streams.find((s) => /\.m3u8/i.test(s.url));
+    if (hmHls) {
+      const m3u = await fetch(hmHls.url, { headers: hmHls.headers || {} }).then((r) => r.text());
+      assert.ok(m3u.includes('#EXTM3U'), 'Expected valid HentaiMama HLS playlist');
+    }
+    console.log(`HentaiMama E2E verified: uncensored=${hmCat.metas.length}, search=${hmSearch.metas.length}, eps=${hmMeta.meta.videos.length}, streams=${hmStr.streams.length}, genres=${hm.getGenres().length}`);
 
     console.log('ALL LIVE E2E TESTS PASSED!');
   } finally {

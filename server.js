@@ -9,48 +9,62 @@ const { getCnoStreams, handleCnoPlay, handleCnoSub } = require('./cno-source');
 const { getVegaStreams, handleVegaPlay } = require('./vega-source');
 const { getFliStreams, handleFliPlay, handleFliSub, getUpstreamState } = require('./fli-source');
 const hg = require('./huangguo-source');
+const hm = require('./hentaimama-source');
 
 const PORT = parseInt(process.env.PORT || '7025', 10);
 const ADDON_VERSION = require('./package.json').version || '1.0.0';
 
 function buildManifest(cfg) {
   const cats = hg.getCategories();
-  const base = {
+  const hmGenres = hm.getGenres();
+  const showHg = !cfg || cfg.huangguo !== false;
+  const showHm = !cfg || cfg.hentaimama !== false;
+  const catalogs = [];
+  if (showHg) {
+    catalogs.push({
+      type: 'series',
+      id: 'huangguo',
+      name: 'Huangguo Drama',
+      extra: [
+        { name: 'genre', options: cats.map((c) => c.name) },
+        { name: 'search' },
+        { name: 'skip' },
+      ],
+    });
+  }
+  if (showHm) {
+    catalogs.push({
+      type: 'series',
+      id: 'hentaimama',
+      name: 'HentaiMama (18+)',
+      extra: [
+        { name: 'genre', options: hmGenres.map((g) => g.name) },
+        { name: 'search' },
+        { name: 'skip' },
+      ],
+    });
+  }
+  const metaPrefixes = [];
+  if (showHg) metaPrefixes.push('hg');
+  if (showHm) metaPrefixes.push('hm');
+  const resources = [];
+  if (catalogs.length) resources.push('catalog');
+  if (metaPrefixes.length) resources.push({ name: 'meta', types: ['series'], idPrefixes: metaPrefixes });
+  resources.push('stream');
+  if (showHg) resources.push({ name: 'subtitles', types: ['series'], idPrefixes: ['hg'] });
+  return {
     id: 'com.lexa.stremio',
     version: ADDON_VERSION,
     name: 'Lexa',
-    description: 'Independent Movies & Series Stremio addon powered by Cno, VegaMovies, Fli & HuangguoAI with dedicated multi-node proxy pools',
+    description: 'Independent Movies & Series Stremio addon powered by Cno, VegaMovies, Fli, HuangguoAI & HentaiMama',
     types: ['movie', 'series'],
-    idPrefixes: ['tt', 'tmdb', 'hg'],
-    resources: [
-      'catalog',
-      { name: 'meta', types: ['series'], idPrefixes: ['hg'] },
-      'stream',
-      { name: 'subtitles', types: ['series'], idPrefixes: ['hg'] },
-    ],
-    catalogs: [
-      {
-        type: 'series',
-        id: 'huangguo',
-        name: 'Huangguo Drama',
-        extra: [
-          { name: 'genre', options: cats.map((c) => c.name) },
-          { name: 'search' },
-          { name: 'skip' },
-        ],
-      },
-    ],
+    idPrefixes: ['tt', 'tmdb', ...metaPrefixes],
+    resources,
+    catalogs,
     behaviorHints: {
       configurable: true,
       configurationRequired: false,
     },
-  };
-  if (!cfg || cfg.huangguo !== false) return base;
-  return {
-    ...base,
-    idPrefixes: ['tt', 'tmdb'],
-    resources: ['stream'],
-    catalogs: [],
   };
 }
 
@@ -97,7 +111,7 @@ function sendJson(res, code, obj) {
 }
 
 function parseCfg(rawCfg) {
-  const cfg = { cno: true, vega: true, fli: true, huangguo: true };
+  const cfg = { cno: true, vega: true, fli: true, huangguo: true, hentaimama: true };
   if (!rawCfg) return cfg;
   try {
     const b64 = String(rawCfg).replace(/-/g, '+').replace(/_/g, '/');
@@ -107,6 +121,7 @@ function parseCfg(rawCfg) {
       if (obj.vg === 0 || obj.vg === false || obj.vega === 0 || obj.vega === false) cfg.vega = false;
       if (obj.fl === 0 || obj.fl === false || obj.fli === 0 || obj.fli === false) cfg.fli = false;
       if (obj.hg === 0 || obj.hg === false || obj.huangguo === 0 || obj.huangguo === false) cfg.huangguo = false;
+      if (obj.hm === 0 || obj.hm === false || obj.hentaimama === 0 || obj.hentaimama === false) cfg.hentaimama = false;
     }
   } catch { /* ignore invalid cfg */ }
   return cfg;
@@ -154,6 +169,10 @@ function renderConfigureHtml(baseUrl) {
     <div><strong>Huangguo Drama</strong><span>Short Dramas (Chinese, Japanese, Harem, Western, DramaBox, ReelShort…) + 12-lang VTT</span></div>
     <input id="hg" type="checkbox" checked>
   </label>
+  <label class="card">
+    <div><strong>HentaiMama (18+)</strong><span>Adult Anime catalog, genres &amp; search (1080p / 720p HLS &amp; MP4)</span></div>
+    <input id="hm" type="checkbox" checked>
+  </label>
   <div class="actions">
     <a id="install" class="btn primary" href="#">Install in Stremio</a>
     <button id="copy" class="btn" type="button">Copy Manifest URL</button>
@@ -167,8 +186,9 @@ function buildUrl() {
   const vg = document.getElementById('vg').checked;
   const fl = document.getElementById('fl').checked;
   const hg = document.getElementById('hg').checked;
-  if (cn && vg && fl && hg) return base + '/manifest.json';
-  const cfg = btoa(JSON.stringify({ cn: cn ? 1 : 0, vg: vg ? 1 : 0, fl: fl ? 1 : 0, hg: hg ? 1 : 0 })).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
+  const hm = document.getElementById('hm').checked;
+  if (cn && vg && fl && hg && hm) return base + '/manifest.json';
+  const cfg = btoa(JSON.stringify({ cn: cn ? 1 : 0, vg: vg ? 1 : 0, fl: fl ? 1 : 0, hg: hg ? 1 : 0, hm: hm ? 1 : 0 })).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
   return base + '/cfg/' + cfg + '/manifest.json';
 }
 function sync() {
@@ -180,6 +200,7 @@ document.getElementById('cn').onchange = sync;
 document.getElementById('vg').onchange = sync;
 document.getElementById('fl').onchange = sync;
 document.getElementById('hg').onchange = sync;
+document.getElementById('hm').onchange = sync;
 document.getElementById('copy').onclick = () => navigator.clipboard && navigator.clipboard.writeText(buildUrl());
 sync();
 </script>
@@ -198,9 +219,25 @@ setInterval(() => {
   _lastLagCheck = now;
 }, 500).unref();
 
+async function runSourceWithRetry(label, fn, srcDeadline) {
+  try {
+    return (await fn()) || [];
+  } catch (e) {
+    console.error(`[${label} err]`, e && (e.stack || e));
+    if (srcDeadline - Date.now() >= 2500) {
+      try {
+        return (await fn()) || [];
+      } catch (e2) {
+        console.error(`[${label} retry err]`, e2 && (e2.stack || e2));
+      }
+    }
+    return [];
+  }
+}
+
 async function handleStream(req, res, type, rawId, cfg, tmoMs = 0) {
   const publicBaseUrl = getPublicBaseUrl(req);
-  const effectiveTmo = tmoMs >= 2000 ? tmoMs : 8200;
+  const effectiveTmo = tmoMs >= 2000 ? tmoMs : 10400;
   const key = `${publicBaseUrl}|${type}|${rawId}|${cfg.cno ? 1 : 0}|${cfg.vega ? 1 : 0}|${cfg.fli ? 1 : 0}|${effectiveTmo}`;
 
   let work = INFLIGHT.get(key);
@@ -214,15 +251,15 @@ async function handleStream(req, res, type, rawId, cfg, tmoMs = 0) {
       console.log(`[stream] ${type}/${rawId} meta=${meta ? meta.title : 'null'} @${Date.now() - t0}ms`);
       if (!meta) return { streams: [] };
 
-      const srcDeadline = deadline - 220;
+      const srcDeadline = deadline - 200;
       let cnStreams = [];
       let vgStreams = [];
       let flStreams = [];
       const tasks = [];
 
-      if (cfg.cno) tasks.push(getCnoStreams(meta, publicBaseUrl, srcDeadline).then((r) => { cnStreams = r || []; }).catch((e) => { console.error('[cno err]', e && (e.stack || e)); }));
-      if (cfg.vega) tasks.push(getVegaStreams(meta, publicBaseUrl, srcDeadline).then((r) => { vgStreams = r || []; }).catch((e) => { console.error('[vega err]', e && (e.stack || e)); }));
-      if (cfg.fli) tasks.push(getFliStreams(meta, publicBaseUrl, srcDeadline).then((r) => { flStreams = r || []; }).catch((e) => { console.error('[fli err]', e && (e.stack || e)); }));
+      if (cfg.cno) tasks.push(runSourceWithRetry('cno', () => getCnoStreams(meta, publicBaseUrl, srcDeadline), srcDeadline).then((r) => { cnStreams = r; }));
+      if (cfg.vega) tasks.push(runSourceWithRetry('vega', () => getVegaStreams(meta, publicBaseUrl, srcDeadline), srcDeadline).then((r) => { vgStreams = r; }));
+      if (cfg.fli) tasks.push(runSourceWithRetry('fli', () => getFliStreams(meta, publicBaseUrl, srcDeadline), srcDeadline).then((r) => { flStreams = r; }));
 
       const outerWait = Math.max(300, deadline - Date.now() - 80);
       await Promise.race([Promise.all(tasks), new Promise((r) => setTimeout(r, outerWait))]);
@@ -335,12 +372,12 @@ function createServer() {
     }
 
     if (path === '/manifest.json') {
-      await hg.discoverCategories(false).catch(() => {});
+      await Promise.allSettled([hg.discoverCategories(false), hm.discoverGenres(false)]);
       return sendJson(res, 200, manifestFor(null));
     }
     const cfgManM = /^\/cfg\/([^/]+)\/manifest\.json$/.exec(path);
     if (cfgManM) {
-      await hg.discoverCategories(false).catch(() => {});
+      await Promise.allSettled([hg.discoverCategories(false), hm.discoverGenres(false)]);
       return sendJson(res, 200, manifestFor(parseCfg(cfgManM[1])));
     }
 
@@ -386,7 +423,7 @@ function createServer() {
       const ex = {};
       if (m[2]) m[2].split('&').forEach((kv) => { const idx = kv.indexOf('='); if (idx > 0) ex[kv.slice(0, idx)] = decodeURIComponent(kv.slice(idx + 1)); });
       for (const [qk, qv] of urlObj.searchParams) if (!ex[qk]) ex[qk] = qv;
-      const metas = await hg.getCatalog(ex.genre || '', ex.search || '', Number(ex.skip || 0) || 0, tmoMs || 8000, getPublicBaseUrl(req)).catch(() => []);
+      const metas = await hg.getCatalog(ex.genre || '', ex.search || '', Number(ex.skip || 0) || 0, tmoMs || 10000, getPublicBaseUrl(req)).catch(() => []);
       return sendJson(res, 200, { metas });
     }
 
@@ -394,7 +431,7 @@ function createServer() {
     if (m) {
       const reqCfg = parseCfg(m[1] || null);
       if (!reqCfg.huangguo) return sendJson(res, 200, { meta: null });
-      const meta = await hg.getMeta(m[2], tmoMs || 8000, getPublicBaseUrl(req)).catch(() => null);
+      const meta = await hg.getMeta(m[2], tmoMs || 10000, getPublicBaseUrl(req)).catch(() => null);
       return sendJson(res, 200, { meta });
     }
 
@@ -402,7 +439,7 @@ function createServer() {
     if (m) {
       const reqCfg = parseCfg(m[1] || null);
       if (!reqCfg.huangguo) return sendJson(res, 200, { subtitles: [] });
-      const subtitles = await hg.getSubtitles(m[2], Number(m[3] || 1), Number(m[4] || 1), tmoMs || 8000).catch(() => []);
+      const subtitles = await hg.getSubtitles(m[2], Number(m[3] || 1), Number(m[4] || 1), tmoMs || 10000).catch(() => []);
       return sendJson(res, 200, { subtitles });
     }
 
@@ -410,7 +447,34 @@ function createServer() {
     if (m) {
       const reqCfg = parseCfg(m[1] || null);
       if (!reqCfg.huangguo) return sendJson(res, 200, { streams: [] });
-      const streams = await hg.getStreams(m[2], Number(m[3] || 1), Number(m[4] || 1), tmoMs || 8000, getPublicBaseUrl(req)).catch(() => []);
+      const streams = await hg.getStreams(m[2], Number(m[3] || 1), Number(m[4] || 1), tmoMs || 10000, getPublicBaseUrl(req)).catch(() => []);
+      return sendJson(res, 200, { streams });
+    }
+
+    m = /^(?:\/cfg\/([^/]+))?\/catalog\/series\/hentaimama(?:\/(.*))?\.json$/.exec(decodedPath);
+    if (m) {
+      const reqCfg = parseCfg(m[1] || null);
+      if (!reqCfg.hentaimama) return sendJson(res, 200, { metas: [] });
+      const ex = {};
+      if (m[2]) m[2].split('&').forEach((kv) => { const idx = kv.indexOf('='); if (idx > 0) ex[kv.slice(0, idx)] = decodeURIComponent(kv.slice(idx + 1)); });
+      for (const [qk, qv] of urlObj.searchParams) if (!ex[qk]) ex[qk] = qv;
+      const metas = await hm.getCatalog(ex.genre || '', ex.search || '', Number(ex.skip || 0) || 0, tmoMs || 10000).catch(() => []);
+      return sendJson(res, 200, { metas });
+    }
+
+    m = /^(?:\/cfg\/([^/]+))?\/meta\/series\/hm:([a-z0-9_-]+)(?:[:/]\d+[:/]\d+)?\.json$/i.exec(decodedPath);
+    if (m) {
+      const reqCfg = parseCfg(m[1] || null);
+      if (!reqCfg.hentaimama) return sendJson(res, 200, { meta: null });
+      const meta = await hm.getMeta(m[2], tmoMs || 10000).catch(() => null);
+      return sendJson(res, 200, { meta });
+    }
+
+    m = /^(?:\/cfg\/([^/]+))?\/stream\/series\/hm:([a-z0-9_-]+)(?:[:/](\d+)[:/](\d+))?\.json$/i.exec(decodedPath);
+    if (m) {
+      const reqCfg = parseCfg(m[1] || null);
+      if (!reqCfg.hentaimama) return sendJson(res, 200, { streams: [] });
+      const streams = await hm.getStreams(m[2], Number(m[3] || 1), Number(m[4] || 1), tmoMs || 10000).catch(() => []);
       return sendJson(res, 200, { streams });
     }
 
@@ -447,8 +511,14 @@ if (require.main === module) {
     cnoPool.startDaemon();
     vegaPool.startDaemon();
     fliPool.startDaemon();
-    setTimeout(() => hg.discoverCategories(true).catch(() => {}), 300).unref();
-    setInterval(() => hg.discoverCategories(true).catch(() => {}), 30 * 60 * 1000).unref();
+    setTimeout(() => {
+      hg.discoverCategories(true).catch(() => {});
+      hm.discoverGenres(true).catch(() => {});
+    }, 300).unref();
+    setInterval(() => {
+      hg.discoverCategories(true).catch(() => {});
+      hm.discoverGenres(true).catch(() => {});
+    }, 30 * 60 * 1000).unref();
   });
 }
 

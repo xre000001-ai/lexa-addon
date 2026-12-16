@@ -1,7 +1,7 @@
 {
   "name": "lexa-addon",
-  "version": "1.2.1",
-  "description": "Lexa Stremio stream addon featuring Cno, VegaMovies, and Fli with dedicated multi-node proxy pools",
+  "version": "1.3.0",
+  "description": "Lexa Stremio stream addon featuring Cno, VegaMovies, Fli, Huangguo Drama, and HentaiMama with dedicated multi-node proxy pools",
   "main": "server.js",
   "scripts": {
     "start": "node --max-old-space-size=384 server.js",

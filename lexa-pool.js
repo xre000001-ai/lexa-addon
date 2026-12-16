@@ -726,11 +726,12 @@ function createPool(config) {
         if (!px || !item) continue;
         const okAt = Number(item.ts || item.okAt || 0);
         const ms = Number(item.ms) || 4000;
-        if (!okAt || now - okAt > keepMs || ms > maxLatencyMs) continue;
+        const staleBootOk = okAt > 0 && _good.length < targetGood;
+        if (!okAt || (!staleBootOk && now - okAt > keepMs) || ms > maxLatencyMs) continue;
         if (isCooledDown(px)) continue;
         const cur = _good.find((x) => x.px === px);
         if (!cur) {
-          _good.push({ px, ms, okAt, fails: 0 });
+          _good.push({ px, ms, okAt: staleBootOk ? now - Math.min(keepMs / 2, 300000) : okAt, fails: 0 });
           added++;
         } else if (okAt > cur.okAt) {
           cur.ms = Math.round(cur.ms * 0.4 + ms * 0.6);

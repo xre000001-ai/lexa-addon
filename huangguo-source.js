@@ -13,6 +13,8 @@ const BASE_CATEGORIES = [
   { name: 'Latest', path: '/en/' },
   { name: 'Recommended', path: '/en/recommend/' },
   { name: 'Hot Rankings', path: '/en/ranks/hot/' },
+  { name: 'Recommended Rankings', path: '/en/ranks/recommend/' },
+  { name: 'Rising Rankings', path: '/en/ranks/potential/' },
   { name: 'HuangguoAI Originals', path: '/en/original/' },
   { name: 'AI Short Dramas', path: '/en/ai-duanju/' },
   { name: 'AI Anime Dramas', path: '/en/ai-manju/' },
@@ -124,20 +126,31 @@ function dedupe(key, fn) {
   return p;
 }
 
-async function fetchHtml(pathOrUrl, timeoutMs = 8000) {
+async function fetchHtml(pathOrUrl, timeoutMs = 10000) {
   const url = /^https?:\/\//i.test(pathOrUrl) ? pathOrUrl : `${BASE_URL}${pathOrUrl}`;
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': UA,
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'en-US,en;q=0.9',
-      Referer: `${BASE_URL}/en/`,
-    },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(Math.max(2000, timeoutMs || 8000)),
-  });
-  if (!res.ok) throw new Error(`hg-http-${res.status}`);
-  return res.text();
+  const t0 = Date.now();
+  const budget = Math.max(2500, timeoutMs || 10000);
+  const run = async (ms) => {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': UA,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        Referer: `${BASE_URL}/en/`,
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(Math.max(2000, ms)),
+    });
+    if (!res.ok) throw new Error(`hg-http-${res.status}`);
+    return res.text();
+  };
+  try {
+    return await run(Math.min(budget, 5500));
+  } catch (err) {
+    const rem = budget - (Date.now() - t0);
+    if (rem >= 2200) return await run(rem);
+    throw err;
+  }
 }
 
 function extractCategoriesFromHtml(html) {
@@ -223,11 +236,14 @@ function getCategories() {
 }
 
 function parseDramaCards(html, origin) {
-  const tracked = [];
-  const untracked = [];
+  const out = [];
   const seen = new Set();
-  const s = String(html || '');
-  const parts = s.split(/<div\b[^>]*class="hg-drama-card"([^>]*)>/i);
+  const raw = String(html || '');
+  const mainIdx = raw.search(/<main\b/i);
+  const s = mainIdx >= 0 ? raw.slice(mainIdx) : raw;
+
+  // 1) Standard drama cards (<div class="hg-drama-card" ...>)
+  const parts = s.split(/<div\b[^>]*class="hg-drama-card(?:\s+[^"]*)?"([^>]*)>/i);
   for (let i = 1; i < parts.length; i += 2) {
     const attrs = parts[i] || '';
     const chunk = (parts[i + 1] || '').slice(0, 3600);
@@ -257,7 +273,7 @@ function parseDramaCards(html, origin) {
     const epText = stripTags(epM ? epM[1] : '');
     const scoreText = stripTags(scoreM ? scoreM[1] : '');
     seen.add(id);
-    const item = {
+    out.push({
       id: `hg:${id}`,
       type: 'series',
       name: title,
@@ -268,11 +284,53 @@ function parseDramaCards(html, origin) {
       imdbRating: /^\d+(?:\.\d+)?$/.test(scoreText) ? scoreText : undefined,
       releaseInfo: epText || undefined,
       description: [scoreText ? `Score ${scoreText}` : '', epText, tags.join(' · ')].filter(Boolean).join(' • ') || undefined,
-    };
-    if (/data-track-item-id=/i.test(attrs)) tracked.push(item);
-    else untracked.push(item);
+    });
   }
-  return tracked.length ? tracked : untracked;
+
+  // 2) Ranking cards (<div class="hg-rank-item" ...> — 100 items on /en/ranks/*)
+  const rParts = s.split(/<div\b[^>]*class="hg-rank-item(?:\s+[^"]*)?"([^>]*)>/i);
+  for (let i = 1; i < rParts.length; i += 2) {
+    const chunk = (rParts[i + 1] || '').slice(0, 4200);
+    const idM = /href="\/en\/video\/(\d+)\/"/i.exec(chunk);
+    if (!idM) continue;
+    const id = idM[1];
+    if (seen.has(id)) continue;
+
+    const titleM = /<(?:div|h[1-6]|a)\s+class="hg-rank-item__title"[^>]*>[\s\S]*?(?:<a[^>]*>([\s\S]*?)<\/a>|([\s\S]*?))<\//i.exec(chunk)
+      || /class="hg-rank-item__cover"[\s\S]{0,600}?\balt="([^"]+)"/i.exec(chunk);
+    const title = stripTags((titleM && (titleM[1] || titleM[2])) || '');
+    if (!title) continue;
+
+    const imgM = /data-src="([^"]+)"/i.exec(chunk)
+      || /data-fallback-src="([^"]+)"/i.exec(chunk)
+      || /<img[^>]+src="([^"]*pic\.[^"]+)"/i.exec(chunk);
+    const rawPoster = imgM ? absUrl(imgM[1]) : '';
+    const poster = rawPoster ? imgProxyUrl(rawPoster, origin) : undefined;
+
+    const epM = /<span\s+class="hg-rank-item__ep"[^>]*>([\s\S]*?)<\/span>/i.exec(chunk);
+    const scoreM = /<span\s+class="hg-rank-item__score"[^>]*>([\s\S]*?)<\/span>/i.exec(chunk);
+    const tags = [...chunk.matchAll(/<a[^>]+class="hg-tag"[^>]*>([\s\S]*?)<\/a>/gi)]
+      .map((tm) => stripTags(tm[1]))
+      .filter(Boolean);
+
+    const epText = stripTags(epM ? epM[1] : '');
+    const scoreText = stripTags(scoreM ? scoreM[1] : '').replace(/[^\d.]/g, '');
+    seen.add(id);
+    out.push({
+      id: `hg:${id}`,
+      type: 'series',
+      name: title,
+      poster,
+      background: poster,
+      posterShape: 'poster',
+      genres: tags.length ? tags : undefined,
+      imdbRating: /^\d+(?:\.\d+)?$/.test(scoreText) ? scoreText : undefined,
+      releaseInfo: epText || undefined,
+      description: [scoreText ? `Score ${scoreText}` : '', epText, tags.join(' · ')].filter(Boolean).join(' • ') || undefined,
+    });
+  }
+
+  return out;
 }
 
 function buildPageUrl(basePath, page) {
@@ -282,37 +340,68 @@ function buildPageUrl(basePath, page) {
   return `${clean}page/${page}/`;
 }
 
-async function getCatalog(genre, search, skip = 0, timeoutMs = 8000, origin = '') {
+async function getCatalog(genre, search, skip = 0, timeoutMs = 10000, origin = '') {
   await discoverCategories(false).catch(() => {});
-  const page = Math.floor(Math.max(0, Number(skip) || 0) / 24) + 1;
   const q = String(search || '').trim();
   const g = String(genre || '').trim();
 
-  let path;
+  let basePath;
   if (q) {
-    const encQ = encodeURIComponent(q);
-    path = page > 1 ? `/en/search/video/${encQ}/page/${page}/` : `/en/search/video/${encQ}/`;
+    basePath = `/en/search/video/${encodeURIComponent(q)}/`;
   } else {
     const cat = _dynamicCategories.find((c) => c.name.toLowerCase() === g.toLowerCase()) || _dynamicCategories[0];
-    path = buildPageUrl(cat.path, page);
+    basePath = cat.path;
   }
-  if (!path) return [];
 
-  const ck = `${path}|${origin}`;
+  const isPaged = /^\/en\/(?:tag|search\/video)\//i.test(basePath);
+  const blockIdx = Math.floor(Math.max(0, Number(skip) || 0) / (isPaged ? 48 : 24)) + 1;
+
+  if (!isPaged) {
+    if (blockIdx > 1) return [];
+    const ck = `${basePath}|${origin}`;
+    const hit = _catCache.get(ck);
+    if (hit && Date.now() - hit.at < CAT_TTL) return hit.items;
+    return dedupe(`cat:${ck}`, async () => {
+      const html = await fetchHtml(basePath, timeoutMs);
+      const items = parseDramaCards(html, origin);
+      if (items.length) {
+        trimMap(_catCache, 160);
+        _catCache.set(ck, { at: Date.now(), items });
+      }
+      return items;
+    });
+  }
+
+  const p1 = (blockIdx - 1) * 2 + 1;
+  const p2 = p1 + 1;
+  const u1 = buildPageUrl(basePath, p1);
+  const u2 = buildPageUrl(basePath, p2);
+  const ck = `${u1}+${u2}|${origin}`;
   const hit = _catCache.get(ck);
   if (hit && Date.now() - hit.at < CAT_TTL) return hit.items;
 
   return dedupe(`cat:${ck}`, async () => {
-    let html = '';
-    try {
-      html = await fetchHtml(path, timeoutMs);
-    } catch (err) {
-      if (page > 1) return [];
-      throw err;
+    const [h1Res, h2Res] = await Promise.allSettled([
+      fetchHtml(u1, timeoutMs),
+      fetchHtml(u2, timeoutMs),
+    ]);
+    if (h1Res.status !== 'fulfilled') {
+      if (p1 > 1) return [];
+      throw h1Res.reason;
     }
-    const items = parseDramaCards(html, origin);
+    const items = [];
+    const seen = new Set();
+    for (const h of [h1Res.value, h2Res.status === 'fulfilled' ? h2Res.value : '']) {
+      if (!h) continue;
+      for (const it of parseDramaCards(h, origin)) {
+        if (!seen.has(it.id)) {
+          seen.add(it.id);
+          items.push(it);
+        }
+      }
+    }
     if (items.length) {
-      trimMap(_catCache, 120);
+      trimMap(_catCache, 160);
       _catCache.set(ck, { at: Date.now(), items });
     }
     return items;
@@ -538,26 +627,34 @@ function extractRealSubtitles(payload, vidData) {
   return out;
 }
 
-async function resolvePlayback(id, ep, timeoutMs = 8000) {
+async function resolvePlayback(id, ep, timeoutMs = 10000) {
   const nEp = Math.max(1, Number(ep) || 1);
   const ck = `${id}:${nEp}`;
   const hit = _pbCache.get(ck);
   if (hit && Date.now() - hit.at < PB_TTL) return hit.data;
 
   return dedupe(`pb:${ck}`, async () => {
+    const t0 = Date.now();
     let pb = null;
-    try {
-      const res = await edgeCall('playback', 'POST', `/api/videos/${id}/episodes/${nEp}/playback`, {}, timeoutMs);
+    const tryPb = async (reqPath, ms) => {
+      const res = await edgeCall('playback', 'POST', reqPath, {}, ms);
       const j = JSON.parse(res.body || '{}');
-      if (j && j.status === 1 && j.data && j.data.streams) pb = j.data;
-    } catch { /* fallback below */ }
+      return (j && j.status === 1 && j.data && j.data.streams) ? j.data : null;
+    };
+    try {
+      pb = await tryPb(`/api/videos/${id}/episodes/${nEp}/playback`, Math.min(5500, timeoutMs));
+    } catch {
+      const rem = timeoutMs - (Date.now() - t0);
+      if (rem >= 2200) {
+        try { pb = await tryPb(`/api/videos/${id}/episodes/${nEp}/playback`, rem); } catch {}
+      }
+    }
 
     if (!pb && nEp === 1) {
-      try {
-        const res = await edgeCall('playback', 'POST', `/api/videos/${id}/playback`, {}, timeoutMs);
-        const j = JSON.parse(res.body || '{}');
-        if (j && j.status === 1 && j.data && j.data.streams) pb = j.data;
-      } catch { /* ignore */ }
+      const rem = timeoutMs - (Date.now() - t0);
+      if (rem >= 2000) {
+        try { pb = await tryPb(`/api/videos/${id}/playback`, rem); } catch {}
+      }
     }
 
     if (!pb) return null;
