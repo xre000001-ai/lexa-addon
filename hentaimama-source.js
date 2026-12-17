@@ -267,6 +267,13 @@ function parseEpisodeNumber(epUrl, label, fallbackIdx) {
   return m ? Number(m[1]) : fallbackIdx;
 }
 
+function parseEpAirDate(str) {
+  const s = String(str || '').trim();
+  if (!s) return undefined;
+  const d = new Date(s);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : undefined;
+}
+
 async function getMeta(rawId, timeoutMs = 10000) {
   const slug = String(rawId || '').replace(/^hm:/i, '').split(':')[0].trim();
   if (!slug) return null;
@@ -284,18 +291,67 @@ async function getMeta(rawId, timeoutMs = 10000) {
       || /<div\b[^>]*class="[^"]*poster[^"]*"[^>]*>[\s\S]*?<img[^>]+src="([^"]+)"/i.exec(html);
     const poster = imgM ? absUrl(imgM[1]) : undefined;
 
+    const bgM = /<meta\s+property="og:image"\s+content="([^"]+)"/i.exec(html);
+    const background = bgM ? absUrl(bgM[1]) : poster;
+
     const descM = /<div\b[^>]*class="[^"]*wp-content[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(html)
       || /<meta\s+name="description"\s+content="([^"]+)"/i.exec(html);
-    const description = stripTags(descM ? descM[1] : '') || undefined;
+    const rawDesc = stripTags(descM ? descM[1] : '');
+
+    const ratingM = /itemprop="ratingValue"[^>]*>([\d.]+)</i.exec(html)
+      || /data-rating="([\d.]+)"/i.exec(html);
+    const imdbRating = ratingM ? ratingM[1] : undefined;
+
+    const airedM = /<span>Aired<\/span>\s*<b>([^<]+)<\/b>/i.exec(html);
+    const aired = stripTags(airedM ? airedM[1] : '');
+    const yrM = /(?:19|20)\d{2}/.exec(aired);
+    const releaseInfo = yrM ? yrM[0] : (aired || undefined);
+
+    const studioM = /<span>Studio<\/span>\s*<b>([\s\S]*?)<\/b>/i.exec(html);
+    const studio = stripTags(studioM ? studioM[1] : '');
+
+    const durM = /<span>Duration<\/span>\s*<b>([^<]+)<\/b>/i.exec(html);
+    const runtime = stripTags(durM ? durM[1] : '');
 
     const genres = [...new Set([...html.matchAll(/href="https?:\/\/[^/"]+\/genre\/[^/"]+\/"[^>]*>([\s\S]*?)<\/a>/gi)]
       .map((m) => stripTags(m[1]))
       .filter(Boolean))];
 
     const epSeen = new Map();
-    const epRe = /<a\b[^>]*href="(https?:\/\/[^/"]+\/episodes\/([^/"]+)\/)"[^>]*>([\s\S]{0,400}?)<\/a>/gi;
+    // 1. Rich dt-se-item episode cards (captures full thumb, air date, rating, overview & episode number)
+    const seRe = /<a\b[^>]*class="[^"]*\bdt-se-item\b[^"]*"[^>]*href="(https?:\/\/[^/"]+\/episodes\/([^/"]+)\/)"[^>]*>([\s\S]{0,6000}?)<\/a>/gi;
     let em;
     let idx = 0;
+    while ((em = seRe.exec(html)) !== null) {
+      const epUrl = em[1];
+      const epSlug = em[2];
+      const body = em[3];
+      if (epSeen.has(epSlug)) continue;
+      idx++;
+      const numM = /class="dt-se-num"[^>]*>[^\d]*(\d+)/i.exec(body);
+      const titleEm = /class="dt-se-title"[^>]*>([\s\S]*?)<\/b>/i.exec(body);
+      const epTitle = stripTags(titleEm ? titleEm[1] : '');
+      const epNum = numM ? Number(numM[1]) : parseEpisodeNumber(epUrl, epTitle, idx);
+      const thumbM = /<img[^>]+src="([^"]+)"/i.exec(body);
+      const thumb = thumbM ? absUrl(thumbM[1]) : poster;
+      const dateEm = /class="dt-se-date"[^>]*>([^<]+)</i.exec(body);
+      const released = parseEpAirDate(dateEm ? dateEm[1] : '');
+      const epDescM = /class="dt-se-desc"[^>]*>([\s\S]*?)<\/span>/i.exec(body);
+      const epDesc = stripTags(epDescM ? epDescM[1] : '');
+      const overview = (epDesc && !/no synopsis added/i.test(epDesc)) ? epDesc : undefined;
+      epSeen.set(epSlug, {
+        epUrl,
+        epSlug,
+        epNum,
+        title: epTitle || `Episode ${epNum}`,
+        thumbnail: thumb,
+        released,
+        overview,
+      });
+    }
+
+    // 2. Fallback: any episode anchor (up to 6000 chars inner HTML so srcset never truncates)
+    const epRe = /<a\b[^>]*href="(https?:\/\/[^/"]+\/episodes\/([^/"]+)\/)"[^>]*>([\s\S]{0,6000}?)<\/a>/gi;
     while ((em = epRe.exec(html)) !== null) {
       const epUrl = em[1];
       const epSlug = em[2];
@@ -308,6 +364,7 @@ async function getMeta(rawId, timeoutMs = 10000) {
         epSlug,
         epNum,
         title: inner && !/watch/i.test(inner) ? inner : `Episode ${epNum}`,
+        thumbnail: poster,
       });
     }
 
@@ -318,6 +375,7 @@ async function getMeta(rawId, timeoutMs = 10000) {
         epSlug: `${slug}-episode-1`,
         epNum: 1,
         title: 'Episode 1',
+        thumbnail: poster,
       }];
     }
 
@@ -326,18 +384,32 @@ async function getMeta(rawId, timeoutMs = 10000) {
       title: ep.title || `Episode ${ep.epNum}`,
       season: 1,
       episode: ep.epNum,
-      thumbnail: poster,
+      thumbnail: ep.thumbnail || poster,
+      ...(ep.released ? { released: ep.released } : {}),
+      ...(ep.overview ? { overview: ep.overview } : {}),
       _epUrl: ep.epUrl,
     }));
+
+    const metaBits = [
+      studio ? `Studio: ${studio}` : '',
+      aired ? `Aired: ${aired}` : '',
+      runtime ? `Duration: ${runtime}` : '',
+      imdbRating ? `Rating: ${imdbRating}/10` : '',
+      rawDesc,
+    ].filter(Boolean);
 
     const meta = {
       id: `hm:${slug}`,
       type: 'series',
       name: title,
       poster,
-      background: poster,
+      background,
       posterShape: 'poster',
-      description,
+      ...(imdbRating ? { imdbRating } : {}),
+      ...(releaseInfo ? { releaseInfo } : {}),
+      ...(runtime ? { runtime } : {}),
+      ...(studio ? { director: [studio] } : {}),
+      description: metaBits.join(' • ') || undefined,
       genres: genres.length ? genres : undefined,
       videos,
     };

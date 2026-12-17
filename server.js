@@ -10,6 +10,7 @@ const { getVegaStreams, handleVegaPlay } = require('./vega-source');
 const { getFliStreams, handleFliPlay, handleFliSub, getUpstreamState } = require('./fli-source');
 const hg = require('./huangguo-source');
 const hm = require('./hentaimama-source');
+const jg = require('./javguru-source');
 
 const PORT = parseInt(process.env.PORT || '7025', 10);
 const ADDON_VERSION = require('./package.json').version || '1.0.0';
@@ -17,8 +18,10 @@ const ADDON_VERSION = require('./package.json').version || '1.0.0';
 function buildManifest(cfg) {
   const cats = hg.getCategories();
   const hmGenres = hm.getGenres();
+  const jgGenres = jg.getGenres();
   const showHg = !cfg || cfg.huangguo !== false;
   const showHm = !cfg || cfg.hentaimama !== false;
+  const showJg = !cfg || cfg.javguru !== false;
   const catalogs = [];
   if (showHg) {
     catalogs.push({
@@ -44,19 +47,32 @@ function buildManifest(cfg) {
       ],
     });
   }
+  if (showJg) {
+    catalogs.push({
+      type: 'movie',
+      id: 'javguru',
+      name: 'JAV.guru (18+)',
+      extra: [
+        { name: 'genre', options: jgGenres.map((g) => g.name) },
+        { name: 'search' },
+        { name: 'skip' },
+      ],
+    });
+  }
   const metaPrefixes = [];
   if (showHg) metaPrefixes.push('hg');
   if (showHm) metaPrefixes.push('hm');
+  if (showJg) metaPrefixes.push('jg');
   const resources = [];
   if (catalogs.length) resources.push('catalog');
-  if (metaPrefixes.length) resources.push({ name: 'meta', types: ['series'], idPrefixes: metaPrefixes });
+  if (metaPrefixes.length) resources.push({ name: 'meta', types: ['movie', 'series'], idPrefixes: metaPrefixes });
   resources.push('stream');
   if (showHg) resources.push({ name: 'subtitles', types: ['series'], idPrefixes: ['hg'] });
   return {
     id: 'com.lexa.stremio',
     version: ADDON_VERSION,
     name: 'Lexa',
-    description: 'Independent Movies & Series Stremio addon powered by Cno, VegaMovies, Fli, HuangguoAI & HentaiMama',
+    description: 'Independent Movies & Series Stremio addon powered by Cno, VegaMovies, Fli, HuangguoAI, HentaiMama & JAV.guru',
     types: ['movie', 'series'],
     idPrefixes: ['tt', 'tmdb', ...metaPrefixes],
     resources,
@@ -111,7 +127,7 @@ function sendJson(res, code, obj) {
 }
 
 function parseCfg(rawCfg) {
-  const cfg = { cno: true, vega: true, fli: true, huangguo: true, hentaimama: true };
+  const cfg = { cno: true, vega: true, fli: true, huangguo: true, hentaimama: true, javguru: true };
   if (!rawCfg) return cfg;
   try {
     const b64 = String(rawCfg).replace(/-/g, '+').replace(/_/g, '/');
@@ -122,6 +138,7 @@ function parseCfg(rawCfg) {
       if (obj.fl === 0 || obj.fl === false || obj.fli === 0 || obj.fli === false) cfg.fli = false;
       if (obj.hg === 0 || obj.hg === false || obj.huangguo === 0 || obj.huangguo === false) cfg.huangguo = false;
       if (obj.hm === 0 || obj.hm === false || obj.hentaimama === 0 || obj.hentaimama === false) cfg.hentaimama = false;
+      if (obj.jg === 0 || obj.jg === false || obj.javguru === 0 || obj.javguru === false) cfg.javguru = false;
     }
   } catch { /* ignore invalid cfg */ }
   return cfg;
@@ -187,8 +204,9 @@ function buildUrl() {
   const fl = document.getElementById('fl').checked;
   const hg = document.getElementById('hg').checked;
   const hm = document.getElementById('hm').checked;
-  if (cn && vg && fl && hg && hm) return base + '/manifest.json';
-  const cfg = btoa(JSON.stringify({ cn: cn ? 1 : 0, vg: vg ? 1 : 0, fl: fl ? 1 : 0, hg: hg ? 1 : 0, hm: hm ? 1 : 0 })).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
+  const jg = document.getElementById('jg').checked;
+  if (cn && vg && fl && hg && hm && jg) return base + '/manifest.json';
+  const cfg = btoa(JSON.stringify({ cn: cn ? 1 : 0, vg: vg ? 1 : 0, fl: fl ? 1 : 0, hg: hg ? 1 : 0, hm: hm ? 1 : 0, jg: jg ? 1 : 0 })).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
   return base + '/cfg/' + cfg + '/manifest.json';
 }
 function sync() {
@@ -201,6 +219,7 @@ document.getElementById('vg').onchange = sync;
 document.getElementById('fl').onchange = sync;
 document.getElementById('hg').onchange = sync;
 document.getElementById('hm').onchange = sync;
+document.getElementById('jg').onchange = sync;
 document.getElementById('copy').onclick = () => navigator.clipboard && navigator.clipboard.writeText(buildUrl());
 sync();
 </script>
@@ -372,13 +391,69 @@ function createServer() {
     }
 
     if (path === '/manifest.json') {
-      await Promise.allSettled([hg.discoverCategories(false), hm.discoverGenres(false)]);
+      await Promise.allSettled([hg.discoverCategories(false), hm.discoverGenres(false), jg.discoverGenres(false)]);
       return sendJson(res, 200, manifestFor(null));
     }
     const cfgManM = /^\/cfg\/([^/]+)\/manifest\.json$/.exec(path);
     if (cfgManM) {
-      await Promise.allSettled([hg.discoverCategories(false), hm.discoverGenres(false)]);
+      await Promise.allSettled([hg.discoverCategories(false), hm.discoverGenres(false), jg.discoverGenres(false)]);
       return sendJson(res, 200, manifestFor(parseCfg(cfgManM[1])));
+    }
+
+
+    if (path === '/jg-play' || /^\/jg-play\/[^/]+\.(?:m3u8|ts)$/i.test(path)) {
+      const t = urlObj.searchParams.get('t');
+      const data = jg.verifyJgToken(t);
+      if (!data || !data.u) {
+        res.writeHead(400, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
+        return res.end('invalid token');
+      }
+      const hdrs = {
+        'User-Agent': jg.UA,
+        ...(data.r ? { Referer: data.r } : {}),
+        ...(data.o ? { Origin: data.o } : {}),
+      };
+      if (data.k === 'pl') {
+        if (req.method === 'HEAD') {
+          res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+          return res.end();
+        }
+        try {
+          const up = await fetch(data.u, { headers: hdrs, redirect: 'follow', signal: AbortSignal.timeout(7000) });
+          const txt = up.ok ? await up.text() : '';
+          if (!up.ok || !txt.includes('#EXTM3U')) {
+            res.writeHead(up.status || 502, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
+            return res.end('jg playlist error');
+          }
+          const rw = jg.rewriteJgM3u8(txt, up.url || data.u, getPublicBaseUrl(req), data.r || '', data.o || '');
+          res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+          return res.end(rw);
+        } catch (e) {
+          res.writeHead(502, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
+          return res.end(e.message || 'jg proxy error');
+        }
+      }
+      try {
+        if (req.headers.range) hdrs.Range = req.headers.range;
+        const up = await fetch(data.u, { method: req.method === 'HEAD' ? 'HEAD' : 'GET', headers: hdrs, redirect: 'follow', signal: AbortSignal.timeout(12000) });
+        const outH = {
+          'Content-Type': up.headers.get('content-type') || 'video/mp2t',
+          'Access-Control-Allow-Origin': '*',
+          'Accept-Ranges': up.headers.get('accept-ranges') || 'bytes',
+        };
+        if (up.headers.get('content-range')) outH['Content-Range'] = up.headers.get('content-range');
+        if (up.headers.get('content-length')) outH['Content-Length'] = up.headers.get('content-length');
+        res.writeHead(up.status, outH);
+        if (req.method === 'HEAD' || !up.body) return res.end();
+        const { Readable } = require('node:stream');
+        const st = Readable.fromWeb(up.body);
+        res.once('close', () => { try { st.destroy(); } catch {} });
+        st.on('error', () => { if (!res.writableEnded) res.end(); });
+        return st.pipe(res);
+      } catch (e) {
+        if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
+        return res.end(e.message || 'jg seg error');
+      }
     }
 
     let hgm = /^\/hg\/img\/([A-Za-z0-9_-]+)(?:\.[a-z0-9]+)?$/i.exec(path);
@@ -451,6 +526,34 @@ function createServer() {
       return sendJson(res, 200, { streams });
     }
 
+
+    m = /^(?:\/cfg\/([^/]+))?\/catalog\/movie\/javguru(?:\/(.*))?\.json$/.exec(decodedPath);
+    if (m) {
+      const reqCfg = parseCfg(m[1] || null);
+      if (!reqCfg.javguru) return sendJson(res, 200, { metas: [] });
+      const ex = {};
+      if (m[2]) m[2].split('&').forEach((kv) => { const idx = kv.indexOf('='); if (idx > 0) ex[kv.slice(0, idx)] = decodeURIComponent(kv.slice(idx + 1)); });
+      for (const [qk, qv] of urlObj.searchParams) if (!ex[qk]) ex[qk] = qv;
+      const metas = await jg.getCatalog(ex.genre || '', ex.search || '', Number(ex.skip || 0) || 0, tmoMs || 10400).catch(() => []);
+      return sendJson(res, 200, { metas });
+    }
+
+    m = /^(?:\/cfg\/([^/]+))?\/meta\/movie\/jg:([a-z0-9_-]+)\.json$/i.exec(decodedPath);
+    if (m) {
+      const reqCfg = parseCfg(m[1] || null);
+      if (!reqCfg.javguru) return sendJson(res, 200, { meta: null });
+      const meta = await jg.getMeta(m[2], tmoMs || 10400).catch(() => null);
+      return sendJson(res, 200, { meta });
+    }
+
+    m = /^(?:\/cfg\/([^/]+))?\/stream\/movie\/jg:([a-z0-9_-]+)\.json$/i.exec(decodedPath);
+    if (m) {
+      const reqCfg = parseCfg(m[1] || null);
+      if (!reqCfg.javguru) return sendJson(res, 200, { streams: [] });
+      const streams = await jg.getStreams(m[2], getPublicBaseUrl(req), tmoMs || 10400).catch(() => []);
+      return sendJson(res, 200, { streams });
+    }
+
     m = /^(?:\/cfg\/([^/]+))?\/catalog\/series\/hentaimama(?:\/(.*))?\.json$/.exec(decodedPath);
     if (m) {
       const reqCfg = parseCfg(m[1] || null);
@@ -514,6 +617,8 @@ if (require.main === module) {
     setTimeout(() => {
       hg.discoverCategories(true).catch(() => {});
       hm.discoverGenres(true).catch(() => {});
+      jg.discoverGenres(true).catch(() => {});
+      jg.discoverGenres(true).catch(() => {});
     }, 300).unref();
     setInterval(() => {
       hg.discoverCategories(true).catch(() => {});

@@ -10,7 +10,7 @@ const IMG_KEY = Buffer.from('f5d965df75336270', 'utf8');
 const IMG_IV = Buffer.from('97b60394abc2fbe1', 'utf8');
 
 const BASE_CATEGORIES = [
-  { name: 'Latest', path: '/en/' },
+  { name: 'Latest', path: '/en/newest/' },
   { name: 'Recommended', path: '/en/recommend/' },
   { name: 'Hot Rankings', path: '/en/ranks/hot/' },
   { name: 'Recommended Rankings', path: '/en/ranks/recommend/' },
@@ -334,10 +334,11 @@ function parseDramaCards(html, origin) {
 }
 
 function buildPageUrl(basePath, page) {
-  if (page <= 1) return basePath;
   const clean = basePath.endsWith('/') ? basePath : `${basePath}/`;
-  if (!/^\/en\/(?:tag|search\/video)\//i.test(clean)) return '';
-  return `${clean}page/${page}/`;
+  if (page <= 1) return clean;
+  if (/^\/en\/search\/video\//i.test(clean)) return `${clean}page/${page}/`;
+  const sep = clean.includes('?') ? '&' : '?';
+  return `${clean}${sep}page=${page}`;
 }
 
 async function getCatalog(genre, search, skip = 0, timeoutMs = 10000, origin = '') {
@@ -353,7 +354,7 @@ async function getCatalog(genre, search, skip = 0, timeoutMs = 10000, origin = '
     basePath = cat.path;
   }
 
-  const isPaged = /^\/en\/(?:tag|search\/video)\//i.test(basePath);
+  const isPaged = true;
   const blockIdx = Math.floor(Math.max(0, Number(skip) || 0) / (isPaged ? 48 : 24)) + 1;
 
   if (!isPaged) {

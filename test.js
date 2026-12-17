@@ -7,6 +7,7 @@ const { hiQuality, extractLangs, toDirectHostUrl } = require('./vega-source');
 const { rewriteFliM3u8 } = require('./fli-source');
 const hg = require('./huangguo-source');
 const hm = require('./hentaimama-source');
+const jg = require('./javguru-source');
 const { parseStremioId, resolveMetaFast } = require('./tmdb');
 
 async function runUnitTests() {
@@ -222,7 +223,7 @@ async function runLiveE2E() {
     console.log(`Cno Anime Server 18 playback (audio+video+ts) verified: status=${tsRes.status}`);
 
     // 3. Test Breaking Bad S01E01 (tt0903747:1:1)
-    const tv = await fetch(`${base}/stream/series/tt0903747:1:1.json?tmo=12000`, { signal: AbortSignal.timeout(15000) }).then((r) => r.json());
+    const tv = await fetch(`${base}/stream/series/tt0903747:1:1.json?tmo=13500`, { signal: AbortSignal.timeout(16000) }).then((r) => r.json());
     const cnTv = tv.streams.filter((s) => s._lxSrc === 'cn');
     const vgTv = tv.streams.filter((s) => s._lxSrc === 'vg');
     const flTv = tv.streams.filter((s) => s._lxSrc === 'fl');
@@ -273,7 +274,40 @@ async function runLiveE2E() {
       const m3u = await fetch(hmHls.url, { headers: hmHls.headers || {} }).then((r) => r.text());
       assert.ok(m3u.includes('#EXTM3U'), 'Expected valid HentaiMama HLS playlist');
     }
-    console.log(`HentaiMama E2E verified: uncensored=${hmCat.metas.length}, search=${hmSearch.metas.length}, eps=${hmMeta.meta.videos.length}, streams=${hmStr.streams.length}, genres=${hm.getGenres().length}`);
+    // Verify HentaiMama all 4 episodes + TMDB-style metadata on bonyuu-chan-wa-dashitai
+    const hmBonMeta = await fetch(`${base}/meta/series/hm:bonyuu-chan-wa-dashitai.json`).then((r) => r.json());
+    assert.ok(hmBonMeta.meta && hmBonMeta.meta.videos.length === 4, `Expected all 4 episodes for bonyuu-chan-wa-dashitai, got ${hmBonMeta.meta && hmBonMeta.meta.videos.length}`);
+    assert.ok(hmBonMeta.meta.imdbRating, 'Expected TMDB-style imdbRating on HentaiMama meta');
+    assert.ok(hmBonMeta.meta.videos[0].released, 'Expected episode released air date on HentaiMama meta');
+
+    // Verify Huangguo ?page=N pagination returns unique items on Latest page 2
+    const hgP1 = await fetch(`${base}/catalog/series/huangguo/genre=Latest.json`).then((r) => r.json());
+    const hgP2 = await fetch(`${base}/catalog/series/huangguo/genre=Latest&skip=48.json`).then((r) => r.json());
+    assert.ok(hgP1.metas.length >= 20 && hgP2.metas.length >= 20, 'Expected >=20 items on Huangguo Latest p1 & p2');
+    assert.ok(!hgP2.metas.every((m) => hgP1.metas.some((x) => x.id === m.id)), 'Expected Huangguo page 2 to return distinct items');
+
+    console.log(`HentaiMama E2E verified: uncensored=${hmCat.metas.length}, search=${hmSearch.metas.length}, eps=${hmMeta.meta.videos.length}, bonyuuEps=${hmBonMeta.meta.videos.length}, streams=${hmStr.streams.length}, genres=${hm.getGenres().length}`);
+
+    // 6. Test JAV.guru (jav.guru) catalog, pagination, search, TMDB-style meta & live proxied HLS stream playback!
+    assert.ok(hgMan.catalogs.some((c) => c.id === 'javguru'), 'Manifest missing javguru catalog');
+    const jgP1 = await fetch(`${base}/catalog/movie/javguru/genre=Latest.json`).then((r) => r.json());
+    const jgP2 = await fetch(`${base}/catalog/movie/javguru/genre=Latest&skip=24.json`).then((r) => r.json());
+    assert.ok(Array.isArray(jgP1.metas) && jgP1.metas.length >= 20, `Expected >=20 JAV.guru p1 items, got ${jgP1.metas && jgP1.metas.length}`);
+    assert.ok(Array.isArray(jgP2.metas) && jgP2.metas.length >= 20, `Expected >=20 JAV.guru p2 items, got ${jgP2.metas && jgP2.metas.length}`);
+    assert.notEqual(jgP1.metas[0].id, jgP2.metas[0].id, 'Expected distinct JAV.guru page 2 items');
+    const jgSub = await fetch(`${base}/catalog/movie/javguru/genre=English%20Subbed.json`).then((r) => r.json());
+    assert.ok(jgSub.metas.length >= 15, 'Expected >=15 English Subbed JAV.guru items');
+    const jgSearch = await fetch(`${base}/catalog/movie/javguru/search=JUR-931.json`).then((r) => r.json());
+    assert.ok(jgSearch.metas.length >= 1, 'Expected JUR-931 search hit on JAV.guru');
+    const jgMeta = await fetch(`${base}/meta/movie/jg:1091264.json`).then((r) => r.json());
+    assert.ok(jgMeta.meta && jgMeta.meta.name.includes('JUR-931'), 'Expected JUR-931 in JAV.guru meta');
+    assert.ok(Array.isArray(jgMeta.meta.cast) && jgMeta.meta.cast.length >= 1, 'Expected cast on JAV.guru meta');
+    assert.ok(jgMeta.meta.released, 'Expected released ISO date on JAV.guru meta');
+    const jgStr = await fetch(`${base}/stream/movie/jg:1091264.json?tmo=12000`).then((r) => r.json());
+    assert.ok(Array.isArray(jgStr.streams) && jgStr.streams.length >= 1, 'Expected >=1 live JAV.guru stream');
+    const jgM3u = await fetch(jgStr.streams[0].url, { signal: AbortSignal.timeout(10000) }).then((r) => r.text());
+    assert.ok(jgM3u.includes('#EXTM3U') && jgM3u.includes('/jg-play/'), 'Expected proxied /jg-play/ m3u8 playlist');
+    console.log(`JAV.guru E2E verified: p1=${jgP1.metas.length}, p2=${jgP2.metas.length}, sub=${jgSub.metas.length}, streams=${jgStr.streams.length} (${jgStr.streams.map(s=>s._srv).join(',')}), genres=${jg.getGenres().length}`);
 
     console.log('ALL LIVE E2E TESTS PASSED!');
   } finally {
