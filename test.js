@@ -8,6 +8,9 @@ const { rewriteFliM3u8 } = require('./fli-source');
 const hg = require('./huangguo-source');
 const hm = require('./hentaimama-source');
 const jg = require('./javguru-source');
+const bk = require('./bikiniflix-source');
+const mh = require('./movieshunt-source');
+const md = require('./moviesdrive-source');
 const { parseStremioId, resolveMetaFast } = require('./tmdb');
 
 async function runUnitTests() {
@@ -101,6 +104,18 @@ async function runUnitTests() {
   const plainJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01]);
   assert.equal(hg.decryptCover(plainJpg).ct, 'image/jpeg');
 
+  // 6. BikiniFlix, MoviesHunt, MoviesDrive, HentaiMama catalog/IMDb & JAV.guru unit checks
+  const plainM3u = Buffer.from('#EXTM3U\n#EXTINF:6,\nseg.ts\n', 'utf8');
+  assert.equal(bk.decodePngXorA5(plainM3u).toString('utf8'), plainM3u.toString('utf8'));
+  const fakePng = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(2955, 0), Buffer.from(Buffer.from('#EXTM3U\n').map((b) => b ^ 0xa5))]);
+  assert.equal(bk.decodePngXorA5(fakePng).toString('utf8'), '#EXTM3U\n');
+  assert.ok(bk.rewriteBkM3u8('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1920x1080\nchild.m3u8', 'https://media.bikiniflix.xyz/asset/bikini1/m.m3u8', 'https://lexa.example', 'png-xor-a5').includes('https://lexa.example/bk-play/pl.m3u8?t='));
+
+  assert.equal(mh.isForbidden10Gbps('Server : 10Gbps', 'https://pixel.hubcloud.mov/x'), true);
+  assert.equal(md.isForbidden10Gbps('Download', 'https://gpdl.hubcloud.mov/x'), true);
+  assert.equal(hm.sanitizeGenreLabel('Yandere/Psychopath'), 'Yandere & Psychopath');
+  assert.ok(!hm.getGenres().some((g) => g.name.includes('/')));
+
   console.log('Unit tests passed!');
 }
 
@@ -131,17 +146,27 @@ async function runLiveE2E() {
       fli: h.pools.fli.goodCount,
     }));
 
-    // 1. Test Inception (tt1375666) across ALL 3 sources: Cno, Vega, Fli!
+    // 1. Test Inception (tt1375666) across ALL 6 movie sources: Cno, Vega, Fli, BikiniFlix, MoviesHunt, MoviesDrive!
     const mv = await fetch(`${base}/stream/movie/tt1375666.json?tmo=11000`).then((r) => r.json());
     const cnMv = mv.streams.filter((s) => s._lxSrc === 'cn');
     const vgMv = mv.streams.filter((s) => s._lxSrc === 'vg');
     const flMv = mv.streams.filter((s) => s._lxSrc === 'fl');
-    console.log(`Inception streams -> total=${mv.streams.length}, cno=${cnMv.length}, vega=${vgMv.length}, fli=${flMv.length}`);
+    const bkMv = mv.streams.filter((s) => s._lxSrc === 'bk');
+    const mhMv = mv.streams.filter((s) => s._lxSrc === 'mh');
+    const mdMv = mv.streams.filter((s) => s._lxSrc === 'md');
+    console.log(`Inception streams -> total=${mv.streams.length}, cno=${cnMv.length}, vega=${vgMv.length}, fli=${flMv.length}, bk=${bkMv.length}, mh=${mhMv.length}, md=${mdMv.length}`);
     assert.ok(cnMv.length >= 3, 'Expected >= 3 Cno streams');
     assert.ok(vgMv.length >= 2, 'Expected >= 2 VegaMovies streams');
     assert.ok(flMv.length >= 2, 'Expected >= 2 Fli streams');
+    assert.ok(bkMv.length >= 1, 'Expected >= 1 BikiniFlix stream');
+    assert.ok(mhMv.length >= 1, 'Expected >= 1 MoviesHunt stream');
+    assert.ok(mdMv.length >= 1, 'Expected >= 1 MoviesDrive stream');
     assert.ok(!vgMv.some((s) => /10\s*gbps/i.test(String(s._srv || s.title || ''))), 'Expected no 10Gbps VegaMovies streams');
+    assert.ok(!mhMv.some((s) => /10\s*gbps|pixel\.hubcloud|gpdl\.hubcloud|testzip\.php/i.test(`${s.title} ${s.url}`)), 'Expected no 10Gbps MoviesHunt streams');
+    assert.ok(!mdMv.some((s) => /10\s*gbps|pixel\.hubcloud|gpdl\.hubcloud|testzip\.php/i.test(`${s.title} ${s.url}`)), 'Expected no 10Gbps MoviesDrive streams');
     for (const s of mv.streams) assertPhoenixCardFormat(s, false);
+    const bkM3u = await fetch(bkMv[0].url, { signal: AbortSignal.timeout(8000) }).then((r) => r.text());
+    assert.ok(bkM3u.includes('#EXTM3U') && bkM3u.includes('/bk-play/'), 'Expected proxied /bk-play/ m3u8 playlist');
 
     // Verify Cno m3u8 + init segment playback via proxy!
     const cnFirst = cnMv[0];
@@ -307,7 +332,19 @@ async function runLiveE2E() {
     assert.ok(Array.isArray(jgStr.streams) && jgStr.streams.length >= 1, 'Expected >=1 live JAV.guru stream');
     const jgM3u = await fetch(jgStr.streams[0].url, { signal: AbortSignal.timeout(10000) }).then((r) => r.text());
     assert.ok(jgM3u.includes('#EXTM3U') && jgM3u.includes('/jg-play/'), 'Expected proxied /jg-play/ m3u8 playlist');
-    console.log(`JAV.guru E2E verified: p1=${jgP1.metas.length}, p2=${jgP2.metas.length}, sub=${jgSub.metas.length}, streams=${jgStr.streams.length} (${jgStr.streams.map(s=>s._srv).join(',')}), genres=${jg.getGenres().length}`);
+    // Verify HentaiMama catalog compatibility & IMDb enrichment on Overflow
+    const hmManEntry = hgMan.catalogs.find((c) => c.id === 'hentaimama');
+    assert.ok(hmManEntry && hmManEntry.extra.every((e) => e.isRequired === false), 'HentaiMama catalog extras must set isRequired: false');
+    assert.ok(!hmManEntry.extra[0].options.some((o) => o.includes('/')), 'HentaiMama genre options must not contain /');
+    const hmResMeta = hgMan.resources.find((r) => r && r.name === 'meta');
+    assert.ok(hmResMeta && !hmResMeta.idPrefixes.includes('tt') && !hmResMeta.idPrefixes.includes('tmdb'), 'Lexa meta resource must never declare tt/tmdb prefixes');
+    const hmOvImdb = await hm.lookupImdbMetaForTitle('Overflow', '', 3500);
+    assert.ok(hmOvImdb && hmOvImdb.imdb_id === 'tt1656707', `Expected Overflow IMDb tt1656707, got ${hmOvImdb && hmOvImdb.imdb_id}`);
+
+    // Verify JAV.guru 4K post 998301 now returns streams (VO/LU/JK/DD)
+    const jg4kStr = await fetch(`${base}/stream/movie/jg:998301.json?tmo=12000`).then((r) => r.json());
+    assert.ok(Array.isArray(jg4kStr.streams) && jg4kStr.streams.length >= 1, 'Expected >=1 stream on JAV.guru 4K post 998301');
+    console.log(`JAV.guru E2E verified: p1=${jgP1.metas.length}, p2=${jgP2.metas.length}, sub=${jgSub.metas.length}, streams=${jgStr.streams.length} (${jgStr.streams.map(s=>s._srv).join(',')}), 4k998301=${jg4kStr.streams.length}, genres=${jg.getGenres().length}`);
 
     console.log('ALL LIVE E2E TESTS PASSED!');
   } finally {

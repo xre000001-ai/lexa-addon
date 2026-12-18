@@ -8,6 +8,8 @@
 
 const crypto = require('node:crypto');
 const vm = require('node:vm');
+const cnoPool = (() => { try { return require('./cno-pool'); } catch { return null; } })();
+const vegaPool = (() => { try { return require('./vega-pool'); } catch { return null; } })();
 
 const BASE_URL = (process.env.JAVGURU_BASE || 'https://jav.guru').replace(/\/+$/, '');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -33,7 +35,7 @@ const BASE_CATEGORIES = [
   { name: 'Married Woman', path: '/tag/married-woman/' },
   { name: 'Mature Woman', path: '/tag/mature-woman/' },
   { name: 'Stepmother', path: '/tag/stepmother/' },
-  { name: 'NTR / Cuckold', path: '/tag/cuckold/' },
+  { name: 'NTR & Cuckold', path: '/tag/cuckold/' },
   { name: 'Incest', path: '/tag/incest/' },
   { name: 'School Girls', path: '/tag/school-girls/' },
   { name: 'Cosplay', path: '/tag/cosplay/' },
@@ -160,7 +162,7 @@ function extractTagsFromHtml(html) {
   let m;
   while ((m = re.exec(String(html || ''))) !== null) {
     const slug = m[1].toLowerCase();
-    const rawName = stripTags(m[2]);
+    const rawName = stripTags(m[2]).replace(/\//g, ' & ').replace(/\s+/g, ' ').trim();
     const name = (rawName && rawName.length <= 42) ? rawName : titleFromSlug(slug);
     if (!slug || !name || seen.has(slug)) continue;
     seen.add(slug);
@@ -486,12 +488,79 @@ function extractM3u8Urls(txt) {
   return [...new Set(urls)];
 }
 
+function decodeVoePayload(html) {
+  const s = String(html || '');
+  const m = /<script[^>]+type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/i.exec(s);
+  if (!m) return null;
+  try {
+    const arr = JSON.parse(m[1].trim());
+    const raw = Array.isArray(arr) ? String(arr[0] || '') : '';
+    if (!raw) return null;
+    let txt = raw.replace(/[A-Za-z]/g, (c) => {
+      const code = c.charCodeAt(0) + 13;
+      return String.fromCharCode((c <= 'Z' ? 90 : 122) >= code ? code : code - 26);
+    });
+    for (const pat of ['@$', '^^', '~@', '%?', '*~', '!!', '#&']) {
+      txt = txt.split(pat).join('');
+    }
+    txt = Buffer.from(txt, 'base64').toString('utf8');
+    let shifted = '';
+    for (let i = 0; i < txt.length; i++) shifted += String.fromCharCode(txt.charCodeAt(i) - 3);
+    const rev = shifted.split('').reverse().join('');
+    return JSON.parse(Buffer.from(rev, 'base64').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function fetchViaLexaPool(url, headers = {}, timeoutMs = 4500) {
+  const pools = [cnoPool, vegaPool].filter((p) => p && typeof p.fetchViaPool === 'function');
+  for (const pool of pools) {
+    try {
+      const r = await pool.fetchViaPool(url, {
+        headers: { 'User-Agent': UA, ...headers },
+        timeoutMs: Math.min(timeoutMs, 4200),
+      });
+      if (r && r.status >= 200 && r.status < 400 && r.body) {
+        return { status: r.status, body: r.body.toString('utf8'), url: r.finalUrl || url };
+      }
+    } catch {}
+  }
+  return null;
+}
+
+async function resolveDoodStream(embedUrl, embedOrigin, rem) {
+  const res = await fetchViaLexaPool(embedUrl, { Referer: `${BASE_URL}/` }, Math.min(4200, rem()));
+  if (!res || !res.body || /Just a moment|Attention Required!/i.test(res.body.slice(0, 600))) return [];
+  const pm = /\/pass_md5\/([^'"\s<>]+)/i.exec(res.body);
+  if (!pm) return [];
+  const passUrl = `${embedOrigin}/pass_md5/${pm[1]}`;
+  const tkM = /token=([A-Za-z0-9_-]+)/i.exec(pm[1]);
+  const token = tkM ? tkM[1] : pm[1].split('/').pop();
+  const pr = await fetchViaLexaPool(passUrl, { Referer: embedUrl }, Math.min(3500, rem()));
+  if (!pr || !pr.body || !/^https?:\/\//i.test(pr.body.trim())) return [];
+  const rnd = Math.random().toString(36).slice(2, 12);
+  const mp4Url = `${pr.body.trim()}${rnd}?token=${encodeURIComponent(token)}&expiry=${Date.now()}`;
+  return [{
+    server: 'DD',
+    url: mp4Url,
+    referer: `${embedOrigin}/`,
+    origin: embedOrigin,
+    needsProxy: false,
+  }];
+}
+
 async function resolveButtonToStreams(btn, postUrl, timeoutMs) {
   const t0 = Date.now();
   const rem = () => Math.max(900, timeoutMs - (Date.now() - t0));
 
-  // Step 1: GET /searcho/?xd=... with Referer=postUrl
-  const xdHtml = await fetchHtml(btn.iframeUrl, { headers: { Referer: postUrl } }, Math.min(4000, rem()));
+  // Step 1: GET /searcho/?xd=... with Referer=postUrl (proxy fallback if CF challenge)
+  let xdHtml = await fetchHtml(btn.iframeUrl, { headers: { Referer: postUrl } }, Math.min(4000, rem())).catch(() => '');
+  if (!xdHtml || !/window\.cfg/i.test(xdHtml)) {
+    const px = await fetchViaLexaPool(btn.iframeUrl, { Referer: postUrl }, Math.min(3500, rem()));
+    if (px && px.body) xdHtml = px.body;
+  }
+  if (!xdHtml) return [];
 
   // Step 2: Parse window.cfg (cid, base, rtype, keys) + 3 data-* parts -> reverse -> ?<rtype>r=
   const cidM = /cid\s*:\s*['"]([^'"]+)['"]/i.exec(xdHtml);
@@ -516,17 +585,22 @@ async function resolveButtonToStreams(btn, postUrl, timeoutMs) {
   const xrUrl = `${rBase}?${rType}r=${encodeURIComponent(reverseStr(fullToken))}`;
 
   let embedUrl = '';
-  try {
-    const r = await fetchHtml(xrUrl, { headers: { Referer: btn.iframeUrl }, redirect: 'manual' }, Math.min(3500, rem()));
-    const loc = r.headers && r.headers.get('location');
-    if (loc && /^https?:\/\//i.test(loc) && !/jav\.guru\/searcho/i.test(loc)) {
-      embedUrl = loc;
-    } else if (r.status === 200) {
-      const body = await r.text().catch(() => '');
-      const metaRed = /url=([^"'\s>]+)/i.exec(body) || /window\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/i.exec(body);
-      if (metaRed && /^https?:\/\//i.test(metaRed[1])) embedUrl = metaRed[1];
+  for (let attempt = 0; attempt < 2 && !embedUrl && rem() >= 1500; attempt++) {
+    try {
+      const r = await fetchHtml(xrUrl, { headers: { Referer: btn.iframeUrl }, redirect: 'manual' }, Math.min(3500, rem()));
+      const loc = r.headers && r.headers.get('location');
+      if (loc && /^https?:\/\//i.test(loc) && !/jav\.guru\/searcho|\/cdn-cgi\//i.test(loc)) {
+        embedUrl = loc;
+      } else if (r.status === 200) {
+        const body = await r.text().catch(() => '');
+        const metaRed = /url=([^"'\s>]+)/i.exec(body) || /window\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/i.exec(body);
+        if (metaRed && /^https?:\/\//i.test(metaRed[1]) && !/\/cdn-cgi\//i.test(metaRed[1])) embedUrl = metaRed[1];
+      }
+    } catch {}
+    if (!embedUrl && attempt === 0 && rem() >= 2000) {
+      await new Promise((res) => setTimeout(res, 150));
     }
-  } catch {}
+  }
   if (!embedUrl) return [];
 
   const embedOrigin = (() => { try { return new URL(embedUrl).origin; } catch { return ''; } })();
@@ -548,7 +622,7 @@ async function resolveButtonToStreams(btn, postUrl, timeoutMs) {
           Referer: embedUrl,
         },
         body: JSON.stringify({ filecode: codeM[1] }),
-        signal: AbortSignal.timeout(Math.max(3500, rem() - 200)),
+        signal: AbortSignal.timeout(Math.max(3000, rem() - 200)),
       });
       if (!r.ok) throw new Error('vi-' + r.status);
       const data = await r.json().catch(() => null);
@@ -556,21 +630,55 @@ async function resolveButtonToStreams(btn, postUrl, timeoutMs) {
       if (!/^https?:\/\//i.test(u)) throw new Error('vi-empty');
       return { streaming_url: u, host: h };
     })).catch(() => null);
-    if (!r.ok) return [];
-    const streamUrl = (j && j.streaming_url) || '';
-    if (!/^https?:\/\//i.test(streamUrl)) return [];
+    if (!j || !j.streaming_url) return [];
     return [{
       server: btn.label || 'VI',
-      url: streamUrl,
-      referer: `${(j && j.host) || apiHost}/`,
-      origin: (j && j.host) || apiHost,
+      url: j.streaming_url,
+      referer: `${j.host || apiHost}/`,
+      origin: j.host || apiHost,
       needsProxy: true,
     }];
   }
 
+  // Server DD (vide0.net / doodstream -> proxy bypass + /pass_md5/)
+  if (/vide0\.net|dood\./i.test(embedUrl)) {
+    return resolveDoodStream(embedUrl, embedOrigin, rem);
+  }
+
   // Servers SB (javclan), LU (streamhihi), JK (maxstream), VO (javlesbians)
-  const embedHtml = await fetchHtml(embedUrl, { headers: { Referer: `${BASE_URL}/` } }, Math.max(2000, rem() - 400)).catch(() => '');
+  let embedHtml = await fetchHtml(embedUrl, { headers: { Referer: `${BASE_URL}/` } }, Math.max(2000, rem() - 400)).catch(() => '');
+  if (!embedHtml || /Just a moment|Attention Required!/i.test(embedHtml.slice(0, 600))) {
+    const px = await fetchViaLexaPool(embedUrl, { Referer: `${BASE_URL}/` }, Math.min(3500, rem()));
+    embedHtml = (px && px.body) || '';
+  }
   if (!embedHtml || /Just a moment|Attention Required!/i.test(embedHtml.slice(0, 600))) return [];
+
+  // Server VO (VOE / javlesbians.com): decode obfuscated application/json payload
+  if (/javlesbians|voe\.sx/i.test(embedUrl) || /Watch .* - VOE/i.test(embedHtml.slice(0, 500))) {
+    const voe = decodeVoePayload(embedHtml);
+    if (voe) {
+      const out = [];
+      if (voe.source && /^https?:\/\//i.test(voe.source)) {
+        out.push({
+          server: btn.label || 'VO',
+          url: voe.source,
+          referer: `${embedOrigin}/`,
+          origin: embedOrigin,
+          needsProxy: true,
+        });
+      }
+      if (voe.direct_access_url && /^https?:\/\//i.test(voe.direct_access_url) && !/Big_Buck_Bunny|bbb\.mp4/i.test(voe.direct_access_url)) {
+        out.push({
+          server: `${btn.label || 'VO'} MP4`,
+          url: voe.direct_access_url,
+          referer: `${embedOrigin}/`,
+          origin: embedOrigin,
+          needsProxy: false,
+        });
+      }
+      if (out.length) return out;
+    }
+  }
 
   const unpacked = unpackPacker(embedHtml);
   const m3u8s = extractM3u8Urls(unpacked);
@@ -762,6 +870,7 @@ module.exports = {
   parseCatalogCards,
   parseMetaFromHtml,
   parseButtonsFromPostHtml,
+  decodeVoePayload,
   unpackPacker,
   signJgToken,
   verifyJgToken,

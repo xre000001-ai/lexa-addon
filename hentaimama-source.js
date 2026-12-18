@@ -99,6 +99,10 @@ async function fetchWithRetry(url, opts = {}, timeoutMs = 9500) {
   }
 }
 
+function sanitizeGenreLabel(s) {
+  return String(s || '').replace(/\//g, ' & ').replace(/\s+/g, ' ').trim();
+}
+
 function extractGenresFromHtml(html) {
   const out = [];
   const seen = new Set();
@@ -106,8 +110,8 @@ function extractGenresFromHtml(html) {
   let m;
   while ((m = re.exec(String(html || ''))) !== null) {
     const slug = m[1].toLowerCase();
-    const name = stripTags(m[2]);
-    if (!slug || !name || name.length > 48 || seen.has(slug)) continue;
+    const name = sanitizeGenreLabel(stripTags(m[2]));
+    if (!slug || !name || name.length > 42 || seen.has(slug)) continue;
     seen.add(slug);
     out.push({ name, path: `/genre/${slug}/` });
   }
@@ -127,10 +131,10 @@ async function discoverGenres(force = false) {
       for (const g of [...BASE_GENRES.slice(1), ...found]) {
         if (!g || !g.path || !g.name || seen.has(g.path)) continue;
         seen.add(g.path);
-        merged.push(g);
+        merged.push({ name: sanitizeGenreLabel(g.name), path: g.path });
       }
       if (merged.length >= BASE_GENRES.length) {
-        _dynamicGenres = merged.slice(0, 120);
+        _dynamicGenres = merged.slice(0, 64);
         _discoverAt = Date.now();
       }
     } catch {
@@ -168,8 +172,9 @@ function parseSeriesCards(html) {
       || /<img[^>]+src="([^"]+)"/i.exec(chunk);
     const poster = imgM ? absUrl(imgM[1]) : undefined;
 
-    const ratM = /sc-btn-rating[^>]*>[\s\S]*?(\d+(?:\.\d+)?)/i.exec(chunk);
-    const rating = ratM ? ratM[1] : undefined;
+    const ratM = /sc-btn-rating[^>]*>[\s\S]*?(\d+\.\d+)/i.exec(chunk);
+    const rNum = ratM ? parseFloat(ratM[1]) : NaN;
+    const rating = Number.isFinite(rNum) && rNum >= 1 && rNum <= 10 ? rNum.toFixed(1) : undefined;
 
     const genres = [...chunk.matchAll(/href="https?:\/\/[^/"]+\/genre\/[^/"]+\/"[^>]*>([\s\S]*?)<\/a>/gi)]
       .map((gm) => stripTags(gm[1]))
@@ -272,6 +277,97 @@ function parseEpAirDate(str) {
   if (!s) return undefined;
   const d = new Date(s);
   return Number.isFinite(d.getTime()) ? d.toISOString() : undefined;
+}
+
+const _imdbMetaCache = new Map();
+const IMDB_TTL = 12 * 60 * 60 * 1000;
+
+function normImdbTitle(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/the animation$/i, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+async function lookupImdbMetaForTitle(title, yearHint = '', timeoutMs = 2400) {
+  const clean = normImdbTitle(title);
+  if (!clean || clean.length < 2) return null;
+  const key = `${clean}|${yearHint || ''}`;
+  const cached = _imdbMetaCache.get(key);
+  if (cached && Date.now() - cached.at < IMDB_TTL) return cached.meta;
+
+  try {
+    const q = encodeURIComponent(clean.slice(0, 80));
+    const sugRes = await fetch(`https://v3.sg.media-imdb.com/suggestion/x/${q}.json`, {
+      headers: { 'User-Agent': UA, Accept: 'application/json' },
+      signal: AbortSignal.timeout(Math.min(1800, timeoutMs)),
+    });
+    if (!sugRes.ok) return null;
+    const sug = await sugRes.json().catch(() => null);
+    const items = Array.isArray(sug && sug.d) ? sug.d : [];
+    const wantYr = yearHint ? Number(String(yearHint).slice(0, 4)) : 0;
+
+    let best = null;
+    let bestScore = -1;
+    for (const item of items) {
+      if (!item || !/^tt\d+$/i.test(String(item.id || ''))) continue;
+      const got = normImdbTitle(item.l);
+      if (!got) continue;
+      let sc = 0;
+      if (got === clean) sc += 100;
+      else if (got.replace(/\s+/g, '') === clean.replace(/\s+/g, '')) sc += 90;
+      else if (got.includes(clean) || clean.includes(got)) sc += 50;
+      else continue;
+
+      const kind = String(item.q || item.qid || '').toLowerCase();
+      if (/tv\s*series|tv\s*mini|video|ova|short|anime/i.test(kind)) sc += 20;
+      if (wantYr && item.y) {
+        if (Math.abs(Number(item.y) - wantYr) <= 1) sc += 15;
+        else if (Math.abs(Number(item.y) - wantYr) > 3) sc -= 30;
+      }
+      if (sc > bestScore) { bestScore = sc; best = item; }
+    }
+    if (!best || bestScore < 95) {
+      trimMap(_imdbMetaCache, 300);
+      _imdbMetaCache.set(key, { at: Date.now(), meta: null });
+      return null;
+    }
+
+    const kind = String(best.q || best.qid || '').toLowerCase();
+    const cmTypes = /tv\s*series|tv\s*mini/i.test(kind) ? ['series', 'movie'] : ['series', 'movie'];
+    let cmMeta = null;
+    for (const ct of cmTypes) {
+      const cr = await fetch(`https://v3-cinemeta.strem.io/meta/${ct}/${best.id}.json`, {
+        headers: { 'User-Agent': UA, Accept: 'application/json' },
+        signal: AbortSignal.timeout(Math.min(1800, timeoutMs)),
+      }).catch(() => null);
+      if (cr && cr.ok) {
+        const cj = await cr.json().catch(() => null);
+        if (cj && cj.meta && cj.meta.name) {
+          // Verify animation/anime when genres exist so homonyms (non-anime live-action movies) are not falsely linked
+          const cGenres = Array.isArray(cj.meta.genres) ? cj.meta.genres.map((g) => String(g).toLowerCase()) : [];
+          if (!cGenres.length || cGenres.some((g) => /anim|adult|hentai|short|ecchi|fantasy/i.test(g))) {
+            cmMeta = cj.meta;
+            break;
+          }
+        }
+      }
+    }
+
+    const out = cmMeta || {
+      imdb_id: best.id,
+      name: best.l,
+      releaseInfo: best.y ? String(best.y) : undefined,
+      poster: best.i && best.i.imageUrl ? best.i.imageUrl : undefined,
+    };
+    if (!out.imdb_id) out.imdb_id = best.id;
+    trimMap(_imdbMetaCache, 300);
+    _imdbMetaCache.set(key, { at: Date.now(), meta: out });
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 async function getMeta(rawId, timeoutMs = 10000) {
@@ -413,6 +509,46 @@ async function getMeta(rawId, timeoutMs = 10000) {
       genres: genres.length ? genres : undefined,
       videos,
     };
+
+    // Enrich with IMDb/Cinemeta metadata when this catalog title exists on IMDb
+    const imdbMeta = await lookupImdbMetaForTitle(title, releaseInfo || '', 2400).catch(() => null);
+    if (imdbMeta) {
+      if (imdbMeta.imdb_id) meta.imdb_id = imdbMeta.imdb_id;
+      if (imdbMeta.imdbRating) meta.imdbRating = String(imdbMeta.imdbRating);
+      if (imdbMeta.releaseInfo) meta.releaseInfo = String(imdbMeta.releaseInfo);
+      if (imdbMeta.runtime) meta.runtime = String(imdbMeta.runtime);
+      if (imdbMeta.logo) meta.logo = imdbMeta.logo;
+      if (imdbMeta.background && !meta.background) meta.background = imdbMeta.background;
+      if (imdbMeta.poster && !meta.poster) meta.poster = imdbMeta.poster;
+      if (Array.isArray(imdbMeta.cast) && imdbMeta.cast.length) meta.cast = imdbMeta.cast;
+      if (Array.isArray(imdbMeta.director) && imdbMeta.director.length && !meta.director) meta.director = imdbMeta.director;
+      if (Array.isArray(imdbMeta.genres) && imdbMeta.genres.length) {
+        meta.genres = [...new Set([...(meta.genres || []), ...imdbMeta.genres])].slice(0, 12);
+      }
+      if (imdbMeta.description) {
+        meta.description = [metaBits.slice(0, 4).join(' • '), imdbMeta.description].filter(Boolean).join(' • ');
+      }
+      if (Array.isArray(imdbMeta.videos) && imdbMeta.videos.length) {
+        const epByNum = new Map();
+        for (const iv of imdbMeta.videos) {
+          if (iv && Number(iv.season || 1) === 1 && Number(iv.episode) > 0) {
+            epByNum.set(Number(iv.episode), iv);
+          }
+        }
+        meta.videos = meta.videos.map((v) => {
+          const iv = epByNum.get(v.episode);
+          if (!iv) return v;
+          return {
+            ...v,
+            title: (iv.title || iv.name || v.title),
+            ...(iv.overview && !v.overview ? { overview: iv.overview } : {}),
+            ...(iv.released && !v.released ? { released: iv.released } : {}),
+            ...(iv.thumbnail && !v.thumbnail ? { thumbnail: iv.thumbnail } : {}),
+          };
+        });
+      }
+    }
+
     trimMap(_metaCache, 250);
     _metaCache.set(slug, { at: Date.now(), meta });
     return meta;
@@ -664,6 +800,8 @@ module.exports = {
   BASE_URL,
   discoverGenres,
   getGenres,
+  sanitizeGenreLabel,
+  lookupImdbMetaForTitle,
   parseSeriesCards,
   getCatalog,
   getMeta,
