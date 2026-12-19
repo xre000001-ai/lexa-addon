@@ -559,12 +559,34 @@ function createServer() {
           return res.end('bk seg error');
         }
         if (req.method === 'HEAD') {
-          res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Access-Control-Allow-Origin': '*' });
+          const ctHead = bk.detectSegmentContentType(null, data.u);
+          res.writeHead(200, { 'Content-Type': ctHead, 'Accept-Ranges': 'bytes', 'Access-Control-Allow-Origin': '*' });
           return res.end();
         }
         const ab = await up.arrayBuffer();
         const outBuf = data.e === 'png-xor-a5' ? bk.decodePngXorA5(new Uint8Array(ab)) : Buffer.from(ab);
-        res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Content-Length': outBuf.length, 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+        const ct = bk.detectSegmentContentType(outBuf, data.u);
+        const rangeHdr = String(req.headers.range || '');
+        const rm = /^bytes=(\d*)-(\d*)$/i.exec(rangeHdr);
+        if (rm && outBuf.length > 0) {
+          const total = outBuf.length;
+          let start = rm[1] ? Number(rm[1]) : 0;
+          let end = rm[2] ? Number(rm[2]) : (total - 1);
+          if (!rm[1] && rm[2]) { start = Math.max(0, total - Number(rm[2])); end = total - 1; }
+          start = Math.max(0, Math.min(start, total - 1));
+          end = Math.max(start, Math.min(end, total - 1));
+          const slice = outBuf.subarray(start, end + 1);
+          res.writeHead(206, {
+            'Content-Type': ct,
+            'Content-Range': `bytes ${start}-${end}/${total}`,
+            'Content-Length': slice.length,
+            'Accept-Ranges': 'bytes',
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'no-store',
+          });
+          return res.end(slice);
+        }
+        res.writeHead(200, { 'Content-Type': ct, 'Content-Length': outBuf.length, 'Accept-Ranges': 'bytes', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
         return res.end(outBuf);
       } catch (e) {
         if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
@@ -586,8 +608,9 @@ function createServer() {
         }
         const ab = await up.arrayBuffer();
         const raw = (data.e === 'png-xor-a5' ? bk.decodePngXorA5(new Uint8Array(ab)) : Buffer.from(ab)).toString('utf8');
-        res.writeHead(200, { 'Content-Type': 'text/vtt; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
-        return res.end(raw);
+        const vtt = bk.normalizeBkSubToVtt(raw);
+        res.writeHead(200, { 'Content-Type': 'text/vtt; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=3600' });
+        return res.end(vtt);
       } catch (e) {
         res.writeHead(502, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
         return res.end(e.message || 'bk sub err');
@@ -726,7 +749,6 @@ if (require.main === module) {
     setTimeout(() => {
       hg.discoverCategories(true).catch(() => {});
       hm.discoverGenres(true).catch(() => {});
-      jg.discoverGenres(true).catch(() => {});
       jg.discoverGenres(true).catch(() => {});
     }, 300).unref();
     setInterval(() => {

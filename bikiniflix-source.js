@@ -1,9 +1,10 @@
 'use strict';
 /* bikiniflix-source.js — BikiniFlix (https://bikiniflix.xyz / https://media.bikiniflix.xyz)
  * Supports:
- *  - Server 1 (/source1/{movie|tv}/{tmdb}?format=png&title=...&year=...&imdb=...) + external VTT/SRT captions
+ *  - Server 1 (/source1/{movie|tv}/{tmdb}?format=png&title=...&year=...&imdb=...) + external VTT/SRT/ASS captions
  *  - Server 4 Multi-Audio (/source4/{movie|tv}/{tmdb})
  *  - Transparent png-xor-a5 decoding (PNG IEND header skip + XOR 0xA5) via /bk-play/ proxy
+ *  - Full fMP4 (#EXT-X-MAP init + media) Content-Type detection, byte-Range 206 support, SRT/ASS->WebVTT normalization, and 1st-tap retry
  */
 
 const crypto = require('node:crypto');
@@ -69,7 +70,6 @@ function verifyBkToken(token) {
 
 function decodePngXorA5(inputBuf) {
   const f = inputBuf instanceof Uint8Array ? inputBuf : new Uint8Array(inputBuf);
-  // Plaintext M3U8 or WEBVTT must never be XOR-corrupted even when metadata says encoded='png-xor-a5'
   if (f.length >= 7 && f[0] === 0x23 && f[1] === 0x45 && f[2] === 0x58 && f[3] === 0x54 && f[4] === 0x4d && f[5] === 0x33 && f[6] === 0x55) {
     return Buffer.from(f);
   }
@@ -99,6 +99,60 @@ function decodePngXorA5(inputBuf) {
   return out;
 }
 
+function detectSegmentContentType(buf, urlHint = '') {
+  if (buf && buf.length >= 8) {
+    if (buf[0] === 0x47) return 'video/mp2t';
+    const box = buf.slice(4, 8).toString('ascii');
+    if (box === 'ftyp' || box === 'moof' || box === 'styp' || box === 'sidx' || box === 'free' || box === 'mdat') {
+      return 'video/mp4';
+    }
+  }
+  if (/\.(?:mp4|m4s|m4a|m4v|cmf[va]?)(?:$|[?#])/i.test(String(urlHint || ''))) return 'video/mp4';
+  return 'video/mp2t';
+}
+
+function assTimeToVtt(t) {
+  const m = /^(\d+):(\d{1,2}):(\d{1,2})[.,](\d{1,3})$/.exec(String(t || '').trim());
+  if (!m) return '';
+  const hh = String(Number(m[1])).padStart(2, '0');
+  const mm = String(Number(m[2])).padStart(2, '0');
+  const ss = String(Number(m[3])).padStart(2, '0');
+  const cs = m[4].length === 2 ? `${m[4]}0` : m[4].padEnd(3, '0').slice(0, 3);
+  return `${hh}:${mm}:${ss}.${cs}`;
+}
+
+function normalizeBkSubToVtt(raw) {
+  const s = String(raw || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (!s) return 'WEBVTT\n\n';
+  if (/^WEBVTT\b/i.test(s)) return `${s}\n`;
+
+  // ASS / SSA subtitle -> WebVTT
+  if (/\[Script Info\]/i.test(s) || /^Dialogue:/im.test(s)) {
+    const cues = [];
+    for (const line of s.split('\n')) {
+      if (!/^Dialogue:\s*/i.test(line)) continue;
+      const body = line.replace(/^Dialogue:\s*/i, '');
+      const parts = body.split(',');
+      if (parts.length < 10) continue;
+      const start = assTimeToVtt(parts[1]);
+      const end = assTimeToVtt(parts[2]);
+      const txt = parts.slice(9).join(',')
+        .replace(/\{[^}]*\}/g, '')
+        .replace(/\\[Nn]/g, '\n')
+        .replace(/\\h/g, ' ')
+        .trim();
+      if (start && end && txt) cues.push(`${start} --> ${end}\n${txt}`);
+    }
+    return `WEBVTT\n\n${cues.join('\n\n')}\n`;
+  }
+
+  // SRT -> WebVTT
+  const vttBody = s
+    .replace(/(^|\n)\d+\s*\n(?=\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*-->)/g, '$1')
+    .replace(/(\d{1,2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+  return `WEBVTT\n\n${vttBody}\n`;
+}
+
 function parseMasterInfo(m3u8Text) {
   let maxQ = 0;
   const audios = [];
@@ -118,7 +172,7 @@ function parseMasterInfo(m3u8Text) {
 function rewriteBkM3u8(text, baseUrl, publicBaseUrl, encodedMode = 'none') {
   const lines = String(text || '').split(/\r?\n/);
   const base = String(publicBaseUrl || '').replace(/\/+$/, '');
-  const isMedia = String(text || '').includes('#EXTINF:');
+  const isMedia = String(text || '').includes('#EXTINF:') || String(text || '').includes('#EXT-X-MAP:');
   return lines.map((raw) => {
     const l = raw.trim();
     if (!l) return '';
@@ -126,16 +180,20 @@ function rewriteBkM3u8(text, baseUrl, publicBaseUrl, encodedMode = 'none') {
       return l.replace(/URI="([^"]+)"/gi, (_, uri) => {
         let abs = uri;
         try { abs = new URL(uri, baseUrl).href; } catch {}
-        const isPl = /\.m3u8(?:$|[?#])/i.test(abs) || /TYPE=AUDIO/i.test(l);
+        const isPl = /\.m3u8(?:$|[?#])/i.test(abs) || (/TYPE=(?:AUDIO|SUBTITLES)/i.test(l) && !/\.mp4|\.m4s|\.ts/i.test(abs));
+        const isMp4 = !isPl && (/EXT-X-MAP/i.test(l) || /\.(?:mp4|m4s|m4a)(?:$|[?#])/i.test(abs));
+        const ext = isPl ? 'pl.m3u8' : (isMp4 ? 'seg.mp4' : 'seg.ts');
         const tok = signBkToken({ u: abs, k: isPl ? 'pl' : 'seg', e: encodedMode });
-        return `URI="${base}/bk-play/${isPl ? 'pl.m3u8' : 'seg.ts'}?t=${encodeURIComponent(tok)}"`;
+        return `URI="${base}/bk-play/${ext}?t=${encodeURIComponent(tok)}"`;
       });
     }
     let abs = l;
     try { abs = new URL(l, baseUrl).href; } catch {}
     const isPl = !isMedia || /\.m3u8(?:$|[?#])/i.test(abs);
+    const isMp4 = !isPl && /\.(?:mp4|m4s|m4a)(?:$|[?#])/i.test(abs);
+    const ext = isPl ? 'pl.m3u8' : (isMp4 ? 'seg.mp4' : 'seg.ts');
     const tok = signBkToken({ u: abs, k: isPl ? 'pl' : 'seg', e: encodedMode });
-    return `${base}/bk-play/${isPl ? 'pl.m3u8' : 'seg.ts'}?t=${encodeURIComponent(tok)}`;
+    return `${base}/bk-play/${ext}?t=${encodeURIComponent(tok)}`;
   }).filter(Boolean).join('\n') + '\n';
 }
 
@@ -146,12 +204,26 @@ function mapSubLang(raw) {
 }
 
 async function fetchSourceEndpoint(url, timeoutMs) {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': UA, Origin: ORIGIN, Referer: REF, Accept: 'application/json' },
-    signal: AbortSignal.timeout(Math.max(1500, timeoutMs)),
-  });
-  if (!res.ok) throw new Error(`bk-http-${res.status}`);
-  return res.json();
+  const t0 = Date.now();
+  const budget = Math.max(2000, Number(timeoutMs) || 4800);
+  const once = async (ms) => {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': UA, Origin: ORIGIN, Referer: REF, Accept: 'application/json' },
+      signal: AbortSignal.timeout(Math.max(1400, ms)),
+    });
+    if (!res.ok) throw new Error(`bk-http-${res.status}`);
+    return res.json();
+  };
+  try {
+    return await once(Math.min(budget, 3200));
+  } catch (err) {
+    const rem = budget - (Date.now() - t0);
+    if (rem >= 1600) {
+      await new Promise((r) => setTimeout(r, 120));
+      return once(rem - 120);
+    }
+    throw err;
+  }
 }
 
 async function fetchMediaText(absUrl, encodedMode, timeoutMs) {
@@ -192,7 +264,7 @@ async function getBikiniFlixStreams(meta, publicBaseUrl, deadlineMs) {
   ];
 
   const settled = await Promise.allSettled(jobs.map(async (job) => {
-    const json = await fetchSourceEndpoint(job.url, Math.min(4800, rem()));
+    const json = await fetchSourceEndpoint(job.url, Math.min(5400, rem()));
     if (!json || typeof json.url !== 'string' || !json.url.startsWith('/asset/')) return null;
     const encMode = json.encoded === 'png-xor-a5' ? 'png-xor-a5' : 'none';
     const masterUrl = new URL(json.url, MEDIA_BASE).href;
@@ -267,6 +339,8 @@ module.exports = {
   REF,
   UA,
   decodePngXorA5,
+  detectSegmentContentType,
+  normalizeBkSubToVtt,
   parseMasterInfo,
   signBkToken,
   verifyBkToken,

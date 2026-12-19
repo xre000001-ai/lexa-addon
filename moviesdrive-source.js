@@ -1,6 +1,11 @@
 'use strict';
 /* moviesdrive-source.js — MoviesDrive (dynamic base via Eclipsia config -> new6.moviesdrive.cyou)
- * Extracts 2160p/1080p/720p FSL, FSLv2, PixelDrain & CF-Workers streams, strictly excluding 10Gbps.
+ * Revised Cycle 4:
+ *  - Parallel IMDb + title search (never stops early on partial/wrong IMDb hit)
+ *  - Proper TV Season + Episode block matching (e.g. mdrive.lol/archive/... EP01..EP99)
+ *  - Highest-first quality sorting (2160 -> 1080 -> 720) before slicing
+ *  - Full HubCloud / GamerXYT / VCloud / GDFlix mirror extraction (FSLv2, FSL, CF-Workers, PixelDrain)
+ *  - Strict 10Gbps exclusion + live HTTP Range playback verification
  */
 
 const CONFIG_URL = 'https://cdn.eclipsia.dpdns.org/config.json';
@@ -84,21 +89,34 @@ function parseSearchCards(html, baseUrl) {
   return out;
 }
 
+function extractSeasonNumber(title) {
+  const m = /\b(?:season|s)\s*0*(\d{1,2})\b/i.exec(String(title || ''));
+  return m ? Number(m[1]) : 0;
+}
+
 function pickBestPost(cards, meta) {
   const want = String((meta && meta.title) || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   const wantYr = String((meta && meta.year) || '');
+  const wantSeason = meta && meta.isSeries ? Number(meta.season || 1) : 0;
   let best = null;
   let bestSc = -1;
   for (const c of cards) {
     const got = c.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
     let sc = 0;
+    if (meta && meta.imdbId && c.imdbId === meta.imdbId) sc += 50;
     if (got.includes(want)) sc += 60;
     else {
       const words = want.split(' ').filter((w) => w.length > 2);
       const hits = words.filter((w) => got.includes(w)).length;
       if (words.length && hits >= Math.ceil(words.length * 0.7)) sc += 40;
     }
-    if (sc >= 40 && wantYr && c.title.includes(wantYr)) sc += 20;
+    if (sc < 40) continue;
+    if (wantYr && c.title.includes(wantYr)) sc += 20;
+    if (wantSeason > 0) {
+      const ps = extractSeasonNumber(c.title);
+      if (ps > 0 && ps !== wantSeason) continue;
+      if (ps === wantSeason) sc += 30;
+    }
     if (sc > bestSc) { bestSc = sc; best = c; }
   }
   return bestSc >= 40 ? best : null;
@@ -114,6 +132,7 @@ function extractQualityPages(html) {
     const txt = stripTags(m[2]);
     if (seen.has(href)) continue;
     if (!/mdrive|hubcloud|vcloud|gdflix|pixeldra/i.test(href) && !/\b(?:2160|1080|720)p?\b|\b4k\b/i.test(txt)) continue;
+    if (/\/(?:category|tag|page|wp-|author|feed)\//i.test(href)) continue;
     if (/telegram|whatsapp|instagram|facebook|twitter|480p|360p/i.test(`${txt} ${href}`)) continue;
     if (isForbidden10Gbps(txt, href)) continue;
     seen.add(href);
@@ -121,7 +140,30 @@ function extractQualityPages(html) {
     const sm = /([\d.]+\s*(?:GB|MB))/i.exec(txt);
     out.push({ url: href, quality: qm ? qm[1] : '', size: sm ? sm[1] : '' });
   }
+  out.sort((a, b) => (Number(b.quality) || 0) - (Number(a.quality) || 0));
   return out;
+}
+
+function sliceEpisodeSection(html, episodeNum) {
+  const ep = Number(episodeNum || 1);
+  if (!ep || ep < 1) return html;
+  const s = String(html || '')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ');
+  const marks = [];
+  const re = /(?:>|\[|\b)(?:EP|Ep|Episode)\s*0*(\d{1,3})\b/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    marks.push({ num: Number(m[1]), idx: m.index });
+  }
+  if (!marks.length) return s;
+  for (let i = 0; i < marks.length; i++) {
+    if (marks[i].num === ep) {
+      const nextIdx = i + 1 < marks.length ? marks[i + 1].idx : s.length;
+      return s.slice(marks[i].idx, nextIdx);
+    }
+  }
+  return '';
 }
 
 function extractDirectHosts(html, pageUrl) {
@@ -152,54 +194,100 @@ function extractDirectHosts(html, pageUrl) {
   return out;
 }
 
-async function resolveTargetLink(targetUrl, baseUrl, rem) {
+async function resolveTargetLink(targetUrl, baseUrl, meta, rem) {
   const h1 = await fetchHtml(targetUrl, `${baseUrl}/`, Math.min(3000, rem()));
   if (!h1) return [];
-  const direct1 = extractDirectHosts(h1, targetUrl);
+  const scope = (meta && meta.isSeries) ? sliceEpisodeSection(h1, meta.episode) : h1;
+  if (!scope) return [];
+
+  const direct1 = extractDirectHosts(scope, targetUrl);
   if (direct1.length) return direct1;
 
-  // Check hubcloud/vcloud nested link
-  const hcM = /href="(https:\/\/(?:hubcloud|vcloud)[^"]+)"/i.exec(h1);
-  if (hcM && rem() >= 1200) {
-    const h2 = await fetchHtml(hcM[1], targetUrl, Math.min(2800, rem()));
-    if (!h2) return [];
-    const direct2 = extractDirectHosts(h2, hcM[1]);
-    if (direct2.length) return direct2;
-    const red = /var\s+url\s*=\s*['"]([^'"]+)['"]/.exec(h2) || /id=["']download["'][^>]*href=["']([^'"]+)["']/i.exec(h2);
-    if (red && rem() >= 1000) {
-      let nu = red[1].replace(/&amp;/g, '&');
-      try { nu = new URL(nu, hcM[1]).href; } catch {}
-      const h3 = await fetchHtml(nu, hcM[1], Math.min(2500, rem()));
-      if (h3) return extractDirectHosts(h3, nu);
-    }
+  const nestLinks = [];
+  for (const nm of scope.matchAll(/href="(https:\/\/(?:hubcloud|vcloud|gdflix)[^"]+)"/gi)) {
+    const u = nm[1].replace(/&amp;/g, '&').replace(/https?:\/\/hubcloud\.(?:lol|ink|dad|art|one|foo|top)\//i, 'https://hubcloud.mov/');
+    if (!nestLinks.includes(u)) nestLinks.push(u);
   }
-  return [];
+  if (!nestLinks.length || rem() < 1100) return [];
+
+  const groups = await Promise.all(nestLinks.slice(0, 2).map(async (nu) => {
+    const h2 = await fetchHtml(nu, targetUrl, Math.min(2800, rem()));
+    if (!h2) return [];
+    const d2 = extractDirectHosts(h2, nu);
+    if (d2.length) return d2;
+    const red = /var\s+url\s*=\s*['"]([^'"]+)['"]/.exec(h2)
+      || /id=["']download["'][^>]*href=["']([^'"]+)["']/i.exec(h2)
+      || /href=["'](https?:\/\/gamerxyt\.com\/hubcloud\.php[^"']+)["']/i.exec(h2);
+    if (red && rem() >= 900) {
+      let n3 = red[1].replace(/&amp;/g, '&');
+      try { n3 = new URL(n3, nu).href; } catch {}
+      const h3 = await fetchHtml(n3, nu, Math.min(2500, rem()));
+      if (h3) return extractDirectHosts(h3, n3);
+    }
+    return [];
+  }));
+  return groups.flat();
+}
+
+async function verifyPlayableRange(url, referer, timeoutMs = 2200) {
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': UA,
+        Range: 'bytes=0-1023',
+        ...(referer ? { Referer: referer } : {}),
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(Math.max(900, timeoutMs)),
+    });
+    const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    const okStatus = res.status === 200 || res.status === 206;
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!okStatus || /text\/html|application\/json/i.test(ct)) return false;
+    if (buf.length < 4) return false;
+    const headStr = buf.slice(0, 64).toString('utf8').trimStart();
+    if (/^<(?:\!doctype|html|head|body)/i.test(headStr) || /^\{/.test(headStr)) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function searchMoviesDrive(baseUrl, meta, timeoutMs) {
   const queries = [...new Set([meta.imdbId, meta.title].filter(Boolean))];
-  for (const q of queries) {
+  const allCards = [];
+  const seenUrl = new Set();
+
+  const jsonGroups = await Promise.all(queries.map(async (q) => {
     try {
       const res = await fetch(`${baseUrl}/search.php?q=${encodeURIComponent(q)}&page=1`, {
         headers: { 'User-Agent': UA, Referer: `${baseUrl}/`, Accept: 'application/json' },
         signal: AbortSignal.timeout(Math.min(3200, timeoutMs)),
       });
-      if (res.ok) {
-        const j = await res.json().catch(() => null);
-        const hits = Array.isArray(j && j.hits) ? j.hits : [];
-        const out = [];
-        for (const h of hits) {
-          const doc = (h && h.document) || h;
-          const title = stripTags(doc && (doc.post_title || doc.title));
-          let href = String((doc && (doc.permalink || doc.url)) || '').trim();
-          if (!title || !href) continue;
-          if (!/^https?:\/\//i.test(href)) href = `${baseUrl}${href.startsWith('/') ? '' : '/'}${href}`;
-          out.push({ title, url: href, imdbId: doc.imdb_id || '' });
-        }
-        if (out.length) return out;
-      }
-    } catch {}
+      if (!res.ok) return [];
+      const j = await res.json().catch(() => null);
+      const hits = Array.isArray(j && j.hits) ? j.hits : [];
+      return hits.map((h) => {
+        const doc = (h && h.document) || h;
+        const title = stripTags(doc && (doc.post_title || doc.title));
+        let href = String((doc && (doc.permalink || doc.url)) || '').trim();
+        if (!title || !href) return null;
+        if (!/^https?:\/\//i.test(href)) href = `${baseUrl}${href.startsWith('/') ? '' : '/'}${href}`;
+        return { title, url: href, imdbId: doc.imdb_id || '' };
+      }).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }));
+
+  for (const grp of jsonGroups) {
+    for (const c of grp) {
+      if (!seenUrl.has(c.url)) { seenUrl.add(c.url); allCards.push(c); }
+    }
   }
+  if (allCards.length) return allCards;
+
   const searchHtml = await fetchHtml(`${baseUrl}/?s=${encodeURIComponent(meta.title)}`, `${baseUrl}/`, Math.min(3400, timeoutMs));
   return searchHtml ? parseSearchCards(searchHtml.replace(/<script[\s\S]*?<\/script>/gi, ''), baseUrl) : [];
 }
@@ -215,33 +303,45 @@ async function getMoviesDriveStreams(meta, deadlineMs) {
 
   const baseUrl = await resolveBaseUrl(Math.min(2000, rem()));
   const cards = await searchMoviesDrive(baseUrl, meta, rem());
-  const best = (meta.imdbId && cards.find((c) => c.imdbId === meta.imdbId)) || pickBestPost(cards, meta);
+  const best = pickBestPost(cards, meta);
   if (!best || rem() < 1500) return [];
 
   const postHtml = await fetchHtml(best.url, `${baseUrl}/`, Math.min(3000, rem()));
   if (!postHtml) return [];
 
-  const qPages = extractQualityPages(postHtml).slice(0, 5);
+  const qPages = extractQualityPages(postHtml).slice(0, 6);
   if (!qPages.length) return [];
 
   const resolved = await Promise.all(qPages.map(async (qp) => {
     if (rem() < 1000) return [];
-    const list = await resolveTargetLink(qp.url, baseUrl, rem);
+    const list = await resolveTargetLink(qp.url, baseUrl, meta, rem);
     return list.map((lk) => ({ ...lk, quality: qp.quality || '1080', size: qp.size }));
   }));
 
-  const out = [];
+  const rawItems = [];
   const seenUrl = new Set();
-  const yr = meta.year ? ` | ${meta.year} |` : '';
-  const epLine = isTv ? ` \u23e3 S${meta.season || 1}E${meta.episode || 1}${meta.epTitle ? ` \u2022 ${meta.epTitle}` : ''}\n` : '';
   for (const item of resolved.flat()) {
     if (!item || !item.url || seenUrl.has(item.url) || isForbidden10Gbps(item.srv, item.url)) continue;
     seenUrl.add(item.url);
+    rawItems.push(item);
+  }
+  if (!rawItems.length) return [];
+
+  const vLeft = Math.max(1000, Math.min(2200, rem()));
+  const verified = [];
+  await Promise.all(rawItems.slice(0, 8).map(async (item) => {
+    const ok = await verifyPlayableRange(item.url, item.referer, vLeft);
+    if (ok) verified.push(item);
+  }));
+
+  const yr = meta.year ? ` | ${meta.year} |` : '';
+  const epLine = isTv ? ` \u23e3 S${meta.season || 1}E${meta.episode || 1}${meta.epTitle ? ` \u2022 ${meta.epTitle}` : ''}\n` : '';
+  const out = verified.map((item) => {
     const qNum = String(item.quality || '').replace(/[^0-9]/g, '') || '1080';
     const detail = [meta.originalLanguage || 'Multi Audio', item.size].filter(Boolean).join(' \u00b7 ');
     const title = `\u29c9 ${meta.title}${yr}\n${epLine} \u2318 MoviesDrive \u2317 ${detail} \u2022 ${item.srv}`;
     const hdrs = { 'User-Agent': UA, ...(item.referer ? { Referer: item.referer } : {}) };
-    out.push({
+    return {
       name: `\u25a5 ${qNum} \u25a5`,
       title,
       description: title,
@@ -259,8 +359,9 @@ async function getMoviesDriveStreams(meta, deadlineMs) {
         proxyHeaders: { request: hdrs },
       },
       headers: hdrs,
-    });
-  }
+    };
+  });
+
   if (out.length) {
     out.sort((a, b) => (Number(b._q) || 0) - (Number(a._q) || 0));
     trimMap(_cache, 160);
@@ -276,6 +377,7 @@ module.exports = {
   parseSearchCards,
   pickBestPost,
   extractQualityPages,
+  sliceEpisodeSection,
   extractDirectHosts,
   getMoviesDriveStreams,
 };

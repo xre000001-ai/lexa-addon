@@ -4,7 +4,27 @@
  * from HubCloud / VCloud links, strictly excluding 10Gbps servers.
  */
 
-const BASE_URL = (process.env.MOVIESHUNT_BASE || 'https://movieshunt.run').replace(/\/+$/, '');
+const CONFIG_URL = 'https://cdn.eclipsia.dpdns.org/config.json';
+const FALLBACK_BASE = (process.env.MOVIESHUNT_BASE || 'https://movieshunt.run').replace(/\/+$/, '');
+let _baseUrl = FALLBACK_BASE;
+let _baseAt = 0;
+const BASE_TTL = 45 * 60 * 1000;
+
+async function resolveBaseUrl(timeoutMs = 2000) {
+  if (_baseAt && Date.now() - _baseAt < BASE_TTL) return _baseUrl;
+  try {
+    const r = await fetch(CONFIG_URL, { headers: { 'User-Agent': PLAY_UA }, signal: AbortSignal.timeout(timeoutMs) });
+    if (r.ok) {
+      const j = await r.json();
+      const u = j && j.movieshunt && j.movieshunt.base_url;
+      if (u && /^https?:\/\//i.test(u)) {
+        _baseUrl = u.replace(/\/+$/, '');
+        _baseAt = Date.now();
+      }
+    }
+  } catch {}
+  return _baseUrl;
+}
 const UA_LIST = [
   'Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
   'Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
@@ -28,7 +48,7 @@ function isForbidden10Gbps(btnText, url) {
   return /\b10\s*gbps\b/i.test(txt) || /\b10gbps\b/i.test(u) || /\/\/(?:pixel|gpdl)\.hubcloud\./i.test(u) || /\/re\/testzip\.php/i.test(u);
 }
 
-async function fetchText(url, referer = `${BASE_URL}/`, timeoutMs = 4500) {
+async function fetchText(url, referer = `${_baseUrl}/`, timeoutMs = 4500) {
   try {
     const res = await fetch(url, {
       headers: {
@@ -57,7 +77,7 @@ function stripTags(s) {
     .trim();
 }
 
-function parseSearchResults(html) {
+function parseSearchResults(html, baseUrl = _baseUrl) {
   const out = [];
   const re = /<h\d[^>]*class="[^"]*entry-title[^"]*"[^>]*>([\s\S]*?)<\/h\d>/gi;
   let m;
@@ -65,7 +85,7 @@ function parseSearchResults(html) {
     const am = /<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i.exec(m[1]);
     if (!am) continue;
     let href = am[1];
-    if (!/^https?:\/\//i.test(href)) href = `${BASE_URL}${href.startsWith('/') ? '' : '/'}${href}`;
+    if (!/^https?:\/\//i.test(href)) href = `${baseUrl}${href.startsWith('/') ? '' : '/'}${href}`;
     const title = stripTags(am[2]);
     if (title.length > 3) out.push({ title, url: href });
   }
@@ -218,7 +238,8 @@ function parseFinalLinks(html, pageUrl) {
 }
 
 async function resolveHubcloudOrVcloud(targetUrl, type, rem) {
-  const html1 = await fetchText(targetUrl, `${BASE_URL}/`, Math.min(3200, rem()));
+  const cleanUrl = String(targetUrl || '').replace(/https?:\/\/hubcloud\.(?:lol|ink|dad|art|one|foo|top)\//i, 'https://hubcloud.mov/');
+  const html1 = await fetchText(cleanUrl, `${_baseUrl}/`, Math.min(3200, rem()));
   if (!html1) return [];
   let next = '';
   if (type === 'vcloud') {
@@ -230,20 +251,39 @@ async function resolveHubcloudOrVcloud(targetUrl, type, rem) {
   if (!next) {
     const rm = /class="[^"]*\bvd\b[^"]*"[\s\S]{0,400}?<a\b[^>]*href=["']([^"']+)["']/i.exec(html1)
       || /var\s+url\s*=\s*['"]([^'"]+)['"]/.exec(html1)
-      || /id=["']download["'][^>]*href=["']([^'"]+)["']/i.exec(html1);
+      || /id=["']download["'][^>]*href=["']([^'"]+)["']/i.exec(html1)
+      || /href=["'](https?:\/\/gamerxyt\.com\/hubcloud\.php[^"']+)["']/i.exec(html1);
     if (rm) next = rm[1].replace(/&amp;/g, '&');
   }
-  if (!next) return parseFinalLinks(html1, targetUrl);
-  try { next = new URL(next, targetUrl).href; } catch {}
-  const html2 = await fetchText(next, targetUrl, Math.min(3000, rem()));
+  if (!next) return parseFinalLinks(html1, cleanUrl);
+  try { next = new URL(next, cleanUrl).href; } catch {}
+  const html2 = await fetchText(next, cleanUrl, Math.min(3000, rem()));
   return html2 ? parseFinalLinks(html2, next) : [];
 }
 
-async function searchMoviesHunt(q, timeoutMs) {
+async function verifyMhPlayable(url, referer, timeoutMs = 2200) {
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { 'User-Agent': PLAY_UA, Range: 'bytes=0-1023', ...(referer ? { Referer: referer } : {}) },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(Math.max(900, timeoutMs)),
+    });
+    const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    const buf = Buffer.from(await res.arrayBuffer());
+    if ((res.status !== 200 && res.status !== 206) || /text\/html|application\/json/i.test(ct) || buf.length < 4) return false;
+    const head = buf.slice(0, 64).toString('utf8').trimStart();
+    return !/^<(?:\!doctype|html|head|body)/i.test(head) && !/^\{/.test(head);
+  } catch {
+    return false;
+  }
+}
+
+async function searchMoviesHunt(q, timeoutMs, baseUrl = _baseUrl) {
   // Primary: JSON /lookup.php endpoint used by modern movieshunt.run
   try {
-    const res = await fetch(`${BASE_URL}/lookup.php?q=${encodeURIComponent(q)}&page=1&per_page=30`, {
-      headers: { 'User-Agent': pickUA(), Referer: `${BASE_URL}/`, Accept: 'application/json' },
+    const res = await fetch(`${baseUrl}/lookup.php?q=${encodeURIComponent(q)}&page=1&per_page=30`, {
+      headers: { 'User-Agent': pickUA(), Referer: `${baseUrl}/`, Accept: 'application/json' },
       signal: AbortSignal.timeout(Math.min(3500, timeoutMs)),
     });
     if (res.ok) {
@@ -254,15 +294,15 @@ async function searchMoviesHunt(q, timeoutMs) {
         const title = stripTags(h && (h.post_title || h.title));
         let href = String((h && (h.permalink || h.url)) || '').trim();
         if (!title || !href) continue;
-        if (!/^https?:\/\//i.test(href)) href = `${BASE_URL}${href.startsWith('/') ? '' : '/'}${href}`;
+        if (!/^https?:\/\//i.test(href)) href = `${baseUrl}${href.startsWith('/') ? '' : '/'}${href}`;
         out.push({ title, url: href });
       }
       if (out.length) return out;
     }
   } catch {}
   // Fallback: SSR HTML search (strip script tags so JS templates never pollute)
-  const html = await fetchText(`${BASE_URL}/?s=${encodeURIComponent(q)}`, `${BASE_URL}/`, Math.min(3200, timeoutMs));
-  return html ? parseSearchResults(html.replace(/<script[\s\S]*?<\/script>/gi, '')) : [];
+  const html = await fetchText(`${baseUrl}/?s=${encodeURIComponent(q)}`, `${baseUrl}/`, Math.min(3200, timeoutMs));
+  return html ? parseSearchResults(html.replace(/<script[\s\S]*?<\/script>/gi, ''), baseUrl) : [];
 }
 
 async function getMoviesHuntStreams(meta, deadlineMs) {
@@ -274,13 +314,14 @@ async function getMoviesHuntStreams(meta, deadlineMs) {
   const hit = _cache.get(ck);
   if (hit && Date.now() - hit.at < CACHE_TTL) return hit.streams;
 
+  const baseUrl = await resolveBaseUrl(Math.min(1800, rem()));
   const clean = meta.title.replace(/[^a-zA-Z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
   const queries = [...new Set([meta.title.replace(/'/g, '').trim(), clean, clean.replace(/\s*\d{4}\s*/g, ' ').trim()].filter((q) => q.length >= 3))];
 
   let hits = [];
   for (const q of queries.slice(0, 2)) {
     if (rem() < 1500) break;
-    const parsed = await searchMoviesHunt(q, rem());
+    const parsed = await searchMoviesHunt(q, rem(), baseUrl);
     if (parsed.length) {
       hits = matchHits(parsed, meta);
       if (hits.length) break;
@@ -290,7 +331,7 @@ async function getMoviesHuntStreams(meta, deadlineMs) {
 
   for (const post of hits.slice(0, 2)) {
     if (rem() < 1800) break;
-    const postHtml = await fetchText(post.url, `${BASE_URL}/`, Math.min(3000, rem()));
+    const postHtml = await fetchText(post.url, `${baseUrl}/`, Math.min(3000, rem()));
     if (!postHtml) continue;
 
     const tasks = [];
@@ -336,15 +377,29 @@ async function getMoviesHuntStreams(meta, deadlineMs) {
       return links.map((lk) => ({ ...lk, quality: lk.quality || t.q, size: t.size }));
     }));
 
-    const out = [];
+    const rawCandidates = [];
     const seenUrl = new Set();
-    const yr = meta.year ? ` | ${meta.year} |` : '';
-    const epLine = isTv ? ` \u23e3 S${meta.season || 1}E${meta.episode || 1}${meta.epTitle ? ` \u2022 ${meta.epTitle}` : ''}\n` : '';
     for (const item of resolved.flat()) {
       if (!item || !item.url || seenUrl.has(item.url) || isForbidden10Gbps(item.srv, item.url)) continue;
       seenUrl.add(item.url);
       const qNum = String(item.quality || '').replace(/[^0-9]/g, '') || '1080';
       if (Number(qNum) > 0 && Number(qNum) < 720) continue;
+      rawCandidates.push({ ...item, qNum });
+    }
+    if (!rawCandidates.length) continue;
+
+    rawCandidates.sort((a, b) => Number(b.qNum) - Number(a.qNum));
+    const vLeft = Math.max(1000, Math.min(2200, rem()));
+    const verifiedItems = [];
+    await Promise.all(rawCandidates.slice(0, 8).map(async (item) => {
+      if (await verifyMhPlayable(item.url, item.referer, vLeft)) verifiedItems.push(item);
+    }));
+
+    const out = [];
+    const yr = meta.year ? ` | ${meta.year} |` : '';
+    const epLine = isTv ? ` \u23e3 S${meta.season || 1}E${meta.episode || 1}${meta.epTitle ? ` \u2022 ${meta.epTitle}` : ''}\n` : '';
+    for (const item of verifiedItems) {
+      const qNum = item.qNum;
       const detail = [meta.originalLanguage || 'Multi Audio', item.size].filter(Boolean).join(' \u00b7 ');
       const title = `\u29c9 ${meta.title}${yr}\n${epLine} \u2318 MoviesHunt \u2317 ${detail} \u2022 ${item.srv}`;
       const hdrs = { 'User-Agent': PLAY_UA, ...(item.referer ? { Referer: item.referer } : {}) };
@@ -379,7 +434,7 @@ async function getMoviesHuntStreams(meta, deadlineMs) {
 }
 
 module.exports = {
-  BASE_URL,
+  BASE_URL: FALLBACK_BASE,
   isForbidden10Gbps,
   parseSearchResults,
   extractQualityOptions,

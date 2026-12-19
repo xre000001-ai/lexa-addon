@@ -252,10 +252,12 @@ async function runLiveE2E() {
     const cnTv = tv.streams.filter((s) => s._lxSrc === 'cn');
     const vgTv = tv.streams.filter((s) => s._lxSrc === 'vg');
     const flTv = tv.streams.filter((s) => s._lxSrc === 'fl');
-    console.log(`Breaking Bad S01E01 -> total=${tv.streams.length}, cno=${cnTv.length}, vega=${vgTv.length}, fli=${flTv.length}`);
+    const mdTv = tv.streams.filter((s) => s._lxSrc === 'md');
+    console.log(`Breaking Bad S01E01 -> total=${tv.streams.length}, cno=${cnTv.length}, vega=${vgTv.length}, fli=${flTv.length}, md=${mdTv.length}`);
     assert.ok(cnTv.length >= 2, 'Expected Cno TV episode streams');
     assert.ok(vgTv.length >= 2, 'Expected VegaMovies TV episode streams');
     assert.ok(flTv.length >= 2, 'Expected Fli TV episode streams');
+    assert.ok(mdTv.length >= 1, 'Expected MoviesDrive TV episode streams');
     assert.ok(!vgTv.some((s) => /10\s*gbps/i.test(String(s._srv || s.title || ''))), 'Expected no 10Gbps VegaMovies TV streams');
     for (const s of tv.streams) assertPhoenixCardFormat(s, true);
 
@@ -345,6 +347,38 @@ async function runLiveE2E() {
     const jg4kStr = await fetch(`${base}/stream/movie/jg:998301.json?tmo=12000`).then((r) => r.json());
     assert.ok(Array.isArray(jg4kStr.streams) && jg4kStr.streams.length >= 1, 'Expected >=1 stream on JAV.guru 4K post 998301');
     console.log(`JAV.guru E2E verified: p1=${jgP1.metas.length}, p2=${jgP2.metas.length}, sub=${jgSub.metas.length}, streams=${jgStr.streams.length} (${jgStr.streams.map(s=>s._srv).join(',')}), 4k998301=${jg4kStr.streams.length}, genres=${jg.getGenres().length}`);
+
+    // 7. Cycle 4: BikiniFlix fMP4 + ASS->VTT + MoviesDrive Season/Episode + MoviesHunt live verification
+    const bk = require('./bikiniflix-source');
+    const md = require('./moviesdrive-source');
+    const fmp4Init = Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x35]);
+    assert.equal(bk.detectSegmentContentType(fmp4Init, 'init.png'), 'video/mp4');
+    assert.equal(bk.detectSegmentContentType(Buffer.from([0x47, 0x40, 0x00, 0x10, 0, 0, 0, 0]), 'seg.ts'), 'video/mp2t');
+    const assVtt = bk.normalizeBkSubToVtt('[Script Info]\n[Events]\nDialogue: 0,0:00:01.20,0:00:03.50,Default,,0,0,0,,{\\i1}Hello\\NWorld');
+    assert.ok(assVtt.startsWith('WEBVTT') && assVtt.includes('00:00:01.200 --> 00:00:03.500\nHello\nWorld'), `Bad ASS->VTT: ${assVtt}`);
+    const bkRw = bk.rewriteBkM3u8('#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4.0,\nseg0.m4s', 'https://media.bikiniflix.xyz/asset/a/pl.m3u8', base, 'png-xor-a5');
+    assert.ok(bkRw.includes('/bk-play/seg.mp4?t='), 'Expected fMP4 EXT-X-MAP & .m4s to rewrite as seg.mp4');
+
+    const epSlice = md.sliceEpisodeSection('<div>EP01 <a href="https://hubcloud.mov/a">A</a> EP05 <a href="https://hubcloud.mov/e5">E5</a> EP06</div>', 5);
+    assert.ok(epSlice.includes('hubcloud.mov/e5') && !epSlice.includes('hubcloud.mov/a'), 'Expected strict EP05 slice');
+
+    const bkMhMdCfg = Buffer.from(JSON.stringify({ cn: 0, vg: 0, fl: 0, bk: 1, mh: 1, md: 1 })).toString('base64url');
+    const incNew = await fetch(`${base}/cfg/${bkMhMdCfg}/stream/movie/tt1375666.json?tmo=11000`, { signal: AbortSignal.timeout(14000) }).then((r) => r.json());
+    const bkInc = incNew.streams.filter((s) => s._lxSrc === 'bk');
+    const mhInc = incNew.streams.filter((s) => s._lxSrc === 'mh');
+    const mdInc = incNew.streams.filter((s) => s._lxSrc === 'md');
+    console.log(`Cycle 4 Lexa Inception -> bk=${bkInc.length}, mh=${mhInc.length}, md=${mdInc.length}`);
+    assert.ok(bkInc.length >= 1, `Expected >=1 BikiniFlix stream on Inception, got ${bkInc.length}`);
+    const bkMaster = await fetch(bkInc[0].url, { signal: AbortSignal.timeout(10000) }).then((r) => r.text());
+    assert.ok(bkMaster.includes('#EXTM3U'), 'Expected valid BikiniFlix master m3u8');
+    if (bkInc[0].subtitles && bkInc[0].subtitles.length) {
+      const bSub = await fetch(bkInc[0].subtitles[0].url, { signal: AbortSignal.timeout(10000) }).then((r) => r.text());
+      assert.ok(bSub.startsWith('WEBVTT'), 'Expected BikiniFlix subtitle normalized to WEBVTT');
+    }
+    assert.ok(md.getMoviesDriveStreams, 'Expected MoviesDrive export');
+    const sgMd = await md.getMoviesDriveStreams({ title: 'Breaking Bad', year: '2008', imdbId: 'tt0903747', isSeries: true, season: 1, episode: 1 }, Date.now() + 9500);
+    console.log(`Cycle 4 Lexa MoviesDrive Breaking Bad S01E01 -> md=${sgMd.length}`);
+    assert.ok(sgMd.length >= 1, `Expected >=1 MoviesDrive stream on Breaking Bad S01E01, got ${sgMd.length}`);
 
     console.log('ALL LIVE E2E TESTS PASSED!');
   } finally {
