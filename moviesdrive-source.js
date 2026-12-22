@@ -37,10 +37,16 @@ async function resolveBaseUrl(timeoutMs = 2500) {
       const u = j && j.moviesdrive && j.moviesdrive.base_url;
       if (u && /^https?:\/\//i.test(u)) {
         _baseUrl = u.replace(/\/+$/, '');
-        _baseAt = Date.now();
       }
     }
   } catch {}
+  try {
+    const r2 = await fetch(`${_baseUrl}/`, { method: 'HEAD', headers: { 'User-Agent': UA }, redirect: 'follow', signal: AbortSignal.timeout(Math.min(2000, timeoutMs)) });
+    if (r2 && r2.url && /^https?:\/\//i.test(r2.url)) {
+      _baseUrl = new URL(r2.url).origin;
+    }
+  } catch {}
+  _baseAt = Date.now();
   return _baseUrl;
 }
 
@@ -78,9 +84,13 @@ function parseSearchCards(html, baseUrl) {
   const seen = new Set();
   const re = /<a\b[^>]*href="(https?:\/\/[^/"]+\/[^"]+)"[^>]*>([\s\S]{0,600}?)<\/a>/gi;
   let m;
+  let baseHost = '';
+  try { baseHost = new URL(baseUrl).hostname.replace(/^new\d+\./i, ''); } catch {}
   while ((m = re.exec(String(html || ''))) !== null) {
     const href = m[1];
-    if (!href.startsWith(baseUrl) || /\/(?:category|tag|page|wp-|author|feed)\//i.test(href) || href === `${baseUrl}/`) continue;
+    let hHost = '';
+    try { hHost = new URL(href).hostname.replace(/^new\d+\./i, ''); } catch {}
+    if ((!href.startsWith(baseUrl) && (!baseHost || hHost !== baseHost)) || /\/(?:category|tag|page|wp-|author|feed)\//i.test(href) || /^https?:\/\/[^/]+\/?$/i.test(href)) continue;
     const title = stripTags(m[2]);
     if (!title || title.length < 4 || seen.has(href)) continue;
     seen.add(href);
@@ -132,7 +142,7 @@ function extractQualityPages(html) {
     const txt = stripTags(m[2]);
     if (seen.has(href)) continue;
     if (!/mdrive|hubcloud|vcloud|gdflix|pixeldra/i.test(href) && !/\b(?:2160|1080|720)p?\b|\b4k\b/i.test(txt)) continue;
-    if (/\/(?:category|tag|page|wp-|author|feed)\//i.test(href)) continue;
+    if (/\/(?:category|tag|page|wp-|author|feed)\//i.test(href) || /[?&]s=/i.test(href) || /moviesdrive\.cloud/i.test(href)) continue;
     if (/telegram|whatsapp|instagram|facebook|twitter|480p|360p/i.test(`${txt} ${href}`)) continue;
     if (isForbidden10Gbps(txt, href)) continue;
     seen.add(href);
@@ -169,10 +179,21 @@ function sliceEpisodeSection(html, episodeNum) {
 function extractDirectHosts(html, pageUrl) {
   const out = [];
   const seen = new Set();
+  const body = String(html || '');
+  const pxlRe = /var\s+pxl\s*=\s*["'](https?:\/\/pixeldrain\.[a-z0-9.-]+\/(?:u|api\/file)\/([A-Za-z0-9_-]+))["']/gi;
+  let pm;
+  while ((pm = pxlRe.exec(body)) !== null) {
+    if (pm[2] === 'negn6f') continue;
+    const finalUrl = `https://pixeldrain.dev/api/file/${pm[2]}`;
+    if (!seen.has(finalUrl)) {
+      seen.add(finalUrl);
+      out.push({ url: finalUrl, srv: 'PixelDrain', referer: pageUrl });
+    }
+  }
   const re = /<a\b[^>]*href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
   let m;
-  while ((m = re.exec(String(html || ''))) !== null) {
-    const href = m[1].replace(/&amp;/g, '&').trim();
+  while ((m = re.exec(body)) !== null) {
+    const href = m[1].replace(/&amp;/g, '&').trim().replace(/ /g, '%20');
     const txt = stripTags(m[2]);
     if (isForbidden10Gbps(txt, href)) continue;
     if (/\.zip|\.rar|telegram/i.test(`${txt} ${href}`)) continue;
@@ -182,9 +203,9 @@ function extractDirectHosts(html, pageUrl) {
     else if (/hub\.(?:latent|whistle)/i.test(href)) srv = 'FSL';
     else if (/workers\.dev/i.test(href)) srv = 'CF-Workers';
     else if (/pixeldrain\./i.test(href)) {
-      const pm = /\/(?:u|api\/file)\/([A-Za-z0-9_-]+)/i.exec(href);
-      if (!pm) continue;
-      finalUrl = `https://pixeldrain.dev/api/file/${pm[1]}`;
+      const pm2 = /\/(?:u|api\/file)\/([A-Za-z0-9_-]+)/i.exec(href);
+      if (!pm2 || pm2[1] === 'negn6f') continue;
+      finalUrl = `https://pixeldrain.dev/api/file/${pm2[1]}`;
       srv = 'PixelDrain';
     } else continue;
     if (seen.has(finalUrl)) continue;

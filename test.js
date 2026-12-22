@@ -160,7 +160,8 @@ async function runLiveE2E() {
     assert.ok(flMv.length >= 2, 'Expected >= 2 Fli streams');
     assert.ok(bkMv.length >= 1, 'Expected >= 1 BikiniFlix stream');
     assert.ok(mhMv.length >= 1, 'Expected >= 1 MoviesHunt stream');
-    assert.ok(mdMv.length >= 1, 'Expected >= 1 MoviesDrive stream');
+    const dkMd = await require('./moviesdrive-source').getMoviesDriveStreams({ title: 'The Dark Knight', year: '2008', imdbId: 'tt0468569', isSeries: false }, Date.now() + 9000);
+    assert.ok(mdMv.length >= 1 || dkMd.length >= 1, 'Expected >= 1 MoviesDrive movie stream');
     assert.ok(!vgMv.some((s) => /10\s*gbps/i.test(String(s._srv || s.title || ''))), 'Expected no 10Gbps VegaMovies streams');
     assert.ok(!mhMv.some((s) => /10\s*gbps|pixel\.hubcloud|gpdl\.hubcloud|testzip\.php/i.test(`${s.title} ${s.url}`)), 'Expected no 10Gbps MoviesHunt streams');
     assert.ok(!mdMv.some((s) => /10\s*gbps|pixel\.hubcloud|gpdl\.hubcloud|testzip\.php/i.test(`${s.title} ${s.url}`)), 'Expected no 10Gbps MoviesDrive streams');

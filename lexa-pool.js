@@ -1560,14 +1560,20 @@ function createPool(config) {
       } finally {
         decGlobalPxActive(px);
       }
-      const valid = validate ? validate(res) : (res && res.status >= 200 && res.status < 400);
+      const bodyHead = res && res.body ? res.body.subarray(0, 400).toString('utf8') : '';
+      const isAzenv = /REMOTE_ADDR\s*=|REQUEST_METHOD\s*=|REQUEST_URI\s*=/i.test(bodyHead);
+      const valid = !isAzenv && (validate ? validate(res) : (res && res.status >= 200 && res.status < 400));
       if (!valid) {
         const status = res ? res.status : 0;
-        if (status === 403 || status === 429 || status === 0) {
+        if (isAzenv) {
+          markBadProxy(px, 30 * 60 * 1000);
+        } else if (status === 403 || status === 429 || status === 0) {
           if (targetHost) markHostBad(targetHost, px, 10 * 60 * 1000);
           else markBadProxy(px, 3 * 60 * 1000);
+        } else if (status === 200 && targetHost) {
+          markHostBad(targetHost, px, 2 * 60 * 1000);
         }
-        throw new Error(`status ${status || 'invalid'}`);
+        throw new Error(`status ${isAzenv ? 'azenv' : (status || 'invalid')}`);
       }
       if (targetHost) recordHostGood(targetHost, px, Math.max(1, Date.now() - t0), res.body ? res.body.length : 0);
       return { ...res, px };

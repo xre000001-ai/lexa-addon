@@ -411,7 +411,7 @@ async function fetchCnoServerPlaylist(origin, srvNum, kindPath, gateToken, timeo
     hedges: 3,
     maxRetries: 8,
     preferPx,
-    validate: (r) => Boolean(r && (r.status === 404 || (r.status === 200 && r.body && r.body.toString('utf8').includes('#EXTM3U')))),
+    validate: (r) => Boolean(r && r.status === 200 && r.body && r.body.toString('utf8').includes('#EXTM3U')),
   });
   if (!res || res.status !== 200 || !res.body || !res.body.toString('utf8').includes('#EXTM3U')) return null;
   return { res, url: res.finalUrl || url };
@@ -536,7 +536,11 @@ async function getCnoStreams(meta, publicBaseUrl, deadlineMs) {
   }, {
     hedges: 2,
     maxRetries: 4,
-    validate: (r) => r && r.status === 200,
+    validate: (r) => {
+      if (!r || r.status !== 200 || !r.body) return false;
+      const t = r.body.toString('utf8').trimStart();
+      return t.startsWith('{') && t.includes('"files"');
+    },
   }).then((r) => {
     try { return { files: JSON.parse(r.body.toString('utf8')).files || [], px: r.px }; } catch { return null; }
   }).catch(() => null);
@@ -546,8 +550,12 @@ async function getCnoStreams(meta, publicBaseUrl, deadlineMs) {
     timeoutMs: Math.min(3000, rem()),
   }, {
     hedges: 2,
-    maxRetries: 2,
-    validate: (r) => r && r.status === 200,
+    maxRetries: 4,
+    validate: (r) => {
+      if (!r || r.status !== 200 || !r.body) return false;
+      const t = r.body.toString('utf8').trimStart();
+      return t.startsWith('{') && t.includes('"sources"');
+    },
   }).then((r) => {
     try { return JSON.parse(r.body.toString('utf8')).sources || []; } catch { return []; }
   }).catch(() => []);
@@ -557,9 +565,8 @@ async function getCnoStreams(meta, publicBaseUrl, deadlineMs) {
   // When animation/anime, start probing [18, 19, 22, 23] immediately without waiting for gateP or metaSourcesP!
   const earlyAnimeP = meta.isAnimation
     ? Promise.all([18, 19, 22, 23].map(async (srvNum) => {
-      fetchedNums.add(srvNum);
-      const r = await fetchCnoServerPlaylist(origin, srvNum, kindPath, '', Math.min(6500, rem()), null).catch(() => null);
-      if (r) fetchedPlaylists.push({ srvNum, ...r });
+      const r = await fetchCnoServerPlaylist(origin, srvNum, kindPath, '', Math.min(5500, rem()), null).catch(() => null);
+      if (r) { fetchedNums.add(srvNum); fetchedPlaylists.push({ srvNum, ...r }); }
     }))
     : Promise.resolve();
 
