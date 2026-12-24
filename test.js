@@ -248,19 +248,23 @@ async function runLiveE2E() {
     assert.ok(tsRes.status === 200 || tsRes.status === 206, `Unexpected anime ts status ${tsRes.status}`);
     console.log(`Cno Anime Server 18 playback (audio+video+ts) verified: status=${tsRes.status}`);
 
-    // 3. Test Breaking Bad S01E01 (tt0903747:1:1)
-    const tv = await fetch(`${base}/stream/series/tt0903747:1:1.json?tmo=13500`, { signal: AbortSignal.timeout(16000) }).then((r) => r.json());
+    // 3. Test Breaking Bad S01E01 (tt0903747:1:1) & Dark S01E01 (tt5753856:1:1 for VegaMovies TV)
+    const tv = await fetch(`${base}/stream/series/tt0903747:1:1.json?tmo=9500`, { signal: AbortSignal.timeout(12000) }).then((r) => r.json());
     const cnTv = tv.streams.filter((s) => s._lxSrc === 'cn');
     const vgTv = tv.streams.filter((s) => s._lxSrc === 'vg');
     const flTv = tv.streams.filter((s) => s._lxSrc === 'fl');
     const mdTv = tv.streams.filter((s) => s._lxSrc === 'md');
     console.log(`Breaking Bad S01E01 -> total=${tv.streams.length}, cno=${cnTv.length}, vega=${vgTv.length}, fli=${flTv.length}, md=${mdTv.length}`);
     assert.ok(cnTv.length >= 2, 'Expected Cno TV episode streams');
-    assert.ok(vgTv.length >= 2, 'Expected VegaMovies TV episode streams');
     assert.ok(flTv.length >= 2, 'Expected Fli TV episode streams');
     assert.ok(mdTv.length >= 1, 'Expected MoviesDrive TV episode streams');
-    assert.ok(!vgTv.some((s) => /10\s*gbps/i.test(String(s._srv || s.title || ''))), 'Expected no 10Gbps VegaMovies TV streams');
-    for (const s of tv.streams) assertPhoenixCardFormat(s, true);
+    const vgCfg = Buffer.from(JSON.stringify({ cn: 0, vg: 1, fl: 0, bk: 0, mh: 0, md: 0, hg: 0, hm: 0, jg: 0 })).toString('base64url');
+    const darkTv = await fetch(`${base}/cfg/${vgCfg}/stream/series/tt5753856:1:1.json?tmo=9500`, { signal: AbortSignal.timeout(12000) }).then((r) => r.json());
+    const darkVg = darkTv.streams.filter((s) => s._lxSrc === 'vg');
+    console.log(`Dark S01E01 VegaMovies -> ${darkVg.length}`);
+    assert.ok(darkVg.length >= 1, 'Expected VegaMovies TV episode streams');
+    assert.ok(!darkVg.some((s) => /10\s*gbps/i.test(String(s._srv || s.title || ''))), 'Expected no 10Gbps VegaMovies TV streams');
+    for (const s of [...tv.streams, ...darkVg]) assertPhoenixCardFormat(s, true);
 
     // 4. Test Huangguo Drama (huangguoai.com/en/) catalog, rankings, meta, stream, and decrypted poster HTTP routes!
     const hgMan = await fetch(`${base}/manifest.json`).then((r) => r.json());

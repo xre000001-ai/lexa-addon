@@ -38,6 +38,73 @@ function trimMap(m, max) {
   while (m.size > max) m.delete(m.keys().next().value);
 }
 
+function proxyHmImg(rawUrl, origin = '') {
+  const u = String(rawUrl || '').trim();
+  if (!u || !origin || !/^https?:\/\//i.test(u)) return u || undefined;
+  const base = String(origin).replace(/\/+$/, '');
+  if (u.startsWith(`${base}/hm/img/`)) return u;
+  const extM = /\.(webp|jpe?g|png)(?:$|[?#])/i.exec(u);
+  const ext = extM ? extM[1].toLowerCase() : 'jpg';
+  return `${base}/hm/img/${Buffer.from(u, 'utf8').toString('base64url')}.${ext}`;
+}
+
+function wrapCatalogImages(items, origin) {
+  if (!origin || !Array.isArray(items)) return items;
+  return items.map((it) => {
+    if (!it) return it;
+    const p = proxyHmImg(it.poster, origin);
+    const bg = proxyHmImg(it.background || it.poster, origin);
+    return { ...it, ...(p ? { poster: p } : {}), ...(bg ? { background: bg } : {}) };
+  });
+}
+
+function wrapMetaImages(meta, origin) {
+  if (!meta || !origin) return meta;
+  const out = { ...meta };
+  if (out.poster) out.poster = proxyHmImg(out.poster, origin);
+  if (out.background) out.background = proxyHmImg(out.background, origin);
+  if (Array.isArray(out.videos)) {
+    out.videos = out.videos.map((v) => (v && v.thumbnail ? { ...v, thumbnail: proxyHmImg(v.thumbnail, origin) } : v));
+  }
+  return out;
+}
+
+async function handleImageProxy(req, res, tok) {
+  let target = '';
+  try {
+    target = Buffer.from(String(tok || '').replace(/\.[^.]+$/, ''), 'base64url').toString('utf8');
+  } catch {
+    target = '';
+  }
+  if (!/^https?:\/\//i.test(target)) {
+    res.writeHead(400);
+    return res.end('bad-image-token');
+  }
+  try {
+    const r = await fetch(target, {
+      headers: { 'User-Agent': UA, Referer: `${BASE_URL}/` },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!r.ok) {
+      res.writeHead(r.status || 502);
+      return res.end('img-upstream-' + r.status);
+    }
+    const buf = Buffer.from(await r.arrayBuffer());
+    const ct = r.headers.get('content-type') || (/\.webp/i.test(target) ? 'image/webp' : /\.png/i.test(target) ? 'image/png' : 'image/jpeg');
+    res.writeHead(200, {
+      'Content-Type': ct,
+      'Content-Length': buf.length,
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'public, max-age=3600',
+    });
+    return req.method === 'HEAD' ? res.end() : res.end(buf);
+  } catch {
+    res.writeHead(502);
+    return res.end('img-proxy-error');
+  }
+}
+
 function decodeHtml(s) {
   return String(s || '')
     .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
@@ -229,7 +296,7 @@ function parseSeriesCards(html) {
   return out;
 }
 
-async function getCatalog(genre, search, skip = 0, timeoutMs = 10000) {
+async function getCatalog(genre, search, skip = 0, timeoutMs = 10000, origin = '') {
   await discoverGenres(false).catch(() => {});
   const page = Math.floor(Math.max(0, Number(skip) || 0) / 24) + 1;
   const q = String(search || '').trim();
@@ -246,7 +313,7 @@ async function getCatalog(genre, search, skip = 0, timeoutMs = 10000) {
   }
 
   const hit = _catCache.get(url);
-  if (hit && Date.now() - hit.at < CAT_TTL) return hit.items;
+  if (hit && Date.now() - hit.at < CAT_TTL) return wrapCatalogImages(hit.items, origin);
 
   return dedupe(`cat:${url}`, async () => {
     let html = '';
@@ -261,7 +328,7 @@ async function getCatalog(genre, search, skip = 0, timeoutMs = 10000) {
       trimMap(_catCache, 160);
       _catCache.set(url, { at: Date.now(), items });
     }
-    return items;
+    return wrapCatalogImages(items, origin);
   });
 }
 
@@ -370,12 +437,12 @@ async function lookupImdbMetaForTitle(title, yearHint = '', timeoutMs = 2400) {
   }
 }
 
-async function getMeta(rawId, timeoutMs = 10000) {
+async function getMeta(rawId, timeoutMs = 10000, origin = '') {
   const slug = String(rawId || '').replace(/^hm:/i, '').split(':')[0].trim();
   if (!slug) return null;
 
   const hit = _metaCache.get(slug);
-  if (hit && Date.now() - hit.at < META_TTL) return hit.meta;
+  if (hit && Date.now() - hit.at < META_TTL) return wrapMetaImages(hit.meta, origin);
 
   return dedupe(`meta:${slug}`, async () => {
     const html = await fetchWithRetry(`${BASE_URL}/tvshows/${encodeURIComponent(slug)}/`, {}, timeoutMs);
@@ -551,7 +618,7 @@ async function getMeta(rawId, timeoutMs = 10000) {
 
     trimMap(_metaCache, 250);
     _metaCache.set(slug, { at: Date.now(), meta });
-    return meta;
+    return wrapMetaImages(meta, origin);
   });
 }
 
@@ -806,4 +873,5 @@ module.exports = {
   getCatalog,
   getMeta,
   getStreams,
+  handleImageProxy,
 };

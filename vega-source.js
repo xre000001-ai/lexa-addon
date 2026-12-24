@@ -35,8 +35,33 @@ function verifyVegaToken(token) {
   }
 }
 
+async function hiFetchDirect(path, timeoutMs = 2400) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: {
+      'User-Agent': vegaPool.DEFAULT_UA || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36',
+      Referer: `${API_BASE}/`,
+      Origin: API_BASE,
+      Accept: 'application/json, text/plain, */*',
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(Math.max(1000, timeoutMs)),
+  });
+  if (!res.ok) throw new Error(`hi-http-${res.status}`);
+  const txt = (await res.text()).trimStart();
+  if (!txt.startsWith('{') && !txt.startsWith('[')) throw new Error('hi-non-json');
+  return { data: JSON.parse(txt), px: 'direct' };
+}
+
 async function hiFetchJson(path, { timeoutMs = 2400, preferPx = null, hedges = 3, maxRetries = 12 } = {}) {
-  const res = await vegaPool.fetchViaPool(`${API_BASE}${path}`, {
+  const poolHasNodes = (vegaPool.poolStatus && vegaPool.poolStatus().goodCount > 0);
+  if (preferPx === 'direct' || !poolHasNodes) {
+    try {
+      return await hiFetchDirect(path, timeoutMs);
+    } catch {
+      if (!poolHasNodes) return null;
+    }
+  }
+  const runPool = () => vegaPool.fetchViaPool(`${API_BASE}${path}`, {
     headers: {
       Referer: `${API_BASE}/`,
       Origin: API_BASE,
@@ -46,18 +71,56 @@ async function hiFetchJson(path, { timeoutMs = 2400, preferPx = null, hedges = 3
   }, {
     hedges,
     maxRetries,
-    preferPx,
+    preferPx: preferPx && preferPx !== 'direct' ? preferPx : null,
     validate: (r) => {
       if (!r || r.status !== 200 || !r.body) return false;
       const txt = r.body.toString('utf8').trimStart();
       return txt.startsWith('{') || txt.startsWith('[');
     },
-  });
-  try {
-    return { data: JSON.parse(res.body.toString('utf8')), px: res.px };
-  } catch {
-    return null;
+  }).then((res) => ({ data: JSON.parse(res.body.toString('utf8')), px: res.px }));
+
+  if (preferPx && preferPx !== 'direct') {
+    return runPool().catch(() => hiFetchDirect(path, timeoutMs).catch(() => null));
   }
+
+  // Hedge: start direct immediately, launch pool after 900ms (or immediately if direct fails)
+  return new Promise((resolve) => {
+    let settled = false;
+    let poolStarted = false;
+    let directDone = false;
+    let poolDone = false;
+    let timer = null;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(val);
+    };
+    const startPool = () => {
+      if (settled || poolStarted) return;
+      poolStarted = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      runPool().then((res) => {
+        poolDone = true;
+        if (res && res.data) finish(res);
+        else if (directDone) finish(null);
+      }).catch(() => {
+        poolDone = true;
+        if (directDone) finish(null);
+      });
+    };
+    timer = setTimeout(startPool, Math.min(1300, Math.floor(timeoutMs * 0.55)));
+    hiFetchDirect(path, timeoutMs).then((res) => {
+      if (res && res.data) return finish(res);
+      directDone = true;
+      if (poolDone) finish(null);
+      else startPool();
+    }).catch(() => {
+      directDone = true;
+      if (poolDone) finish(null);
+      else startPool();
+    });
+  });
 }
 
 function hiNorm(s) {
@@ -296,6 +359,33 @@ function isDirectPlayableMediaUrl(u) {
 }
 
 async function probeRangeViaPool(url, preferPx, timeoutMs = 1800) {
+  if (preferPx === 'direct') {
+    try {
+      const r = await fetch(url, {
+        method: 'GET',
+        headers: {
+          'User-Agent': vegaPool.DEFAULT_UA || 'Mozilla/5.0',
+          Range: 'bytes=0-511',
+          Referer: `${API_BASE}/`,
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(Math.max(900, timeoutMs)),
+      });
+      const ct = String(r.headers.get('content-type') || '').toLowerCase();
+      if ((r.status !== 200 && r.status !== 206) || /text\/html|application\/json/i.test(ct)) {
+        try { if (r.body) await r.body.cancel(); } catch {}
+        return { ok: false, px: 'direct' };
+      }
+      const reader = r.body && r.body.getReader ? r.body.getReader() : null;
+      const chunk = reader ? await reader.read() : null;
+      try { if (reader) await reader.cancel(); } catch {}
+      const head = chunk && chunk.value ? Buffer.from(chunk.value.slice(0, 64)).toString('utf8') : '';
+      if (/^\s*<!doctype|^\s*<html/i.test(head)) return { ok: false, px: 'direct' };
+      return { ok: Boolean(chunk && chunk.value && chunk.value.length > 0), px: 'direct' };
+    } catch {
+      return { ok: false, px: 'direct' };
+    }
+  }
   const px = preferPx || vegaPool.getFastNodes(1)[0];
   if (!px) return { ok: false, px: preferPx };
   try {
@@ -410,15 +500,24 @@ async function getVegaStreams(meta, publicBaseUrl, deadlineMs) {
         let rawUrl = null;
         for (const k of [option.ks, option.k].filter(Boolean)) {
           try {
-            const goR = await vegaPool.fetchFollowPooled(pinnedPx, `${API_BASE}/hapi/go?k=${encodeURIComponent(k)}&m=u`, {
-              headers: { Referer: `${API_BASE}/`, Origin: API_BASE, Accept: 'application/json' },
-              timeoutMs: Math.min(3200, rem()),
-            }, 2);
-            if (goR && goR.status === 200 && goR.body) {
-              const j = JSON.parse(goR.body.toString('utf8'));
+            if (pinnedPx === 'direct') {
+              const rDirect = await hiFetchDirect(`/hapi/go?k=${encodeURIComponent(k)}&m=u`, Math.min(3200, rem()));
+              const j = rDirect && rDirect.data;
               if (j && typeof j.url === 'string' && /^https?:\/\//i.test(j.url)) {
                 rawUrl = j.url;
                 break;
+              }
+            } else {
+              const goR = await vegaPool.fetchFollowPooled(pinnedPx, `${API_BASE}/hapi/go?k=${encodeURIComponent(k)}&m=u`, {
+                headers: { Referer: `${API_BASE}/`, Origin: API_BASE, Accept: 'application/json' },
+                timeoutMs: Math.min(3200, rem()),
+              }, 2);
+              if (goR && goR.status === 200 && goR.body) {
+                const j = JSON.parse(goR.body.toString('utf8'));
+                if (j && typeof j.url === 'string' && /^https?:\/\//i.test(j.url)) {
+                  rawUrl = j.url;
+                  break;
+                }
               }
             }
           } catch { /* try fallback key */ }

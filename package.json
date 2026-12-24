@@ -1,6 +1,6 @@
 {
   "name": "lexa-addon",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "description": "Lexa Stremio stream addon featuring Cno, VegaMovies, Fli, Huangguo Drama, and HentaiMama with dedicated multi-node proxy pools",
   "main": "server.js",
   "scripts": {

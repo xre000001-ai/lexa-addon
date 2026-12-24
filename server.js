@@ -284,7 +284,7 @@ async function runSourceWithRetry(label, fn, srcDeadline) {
 
 async function handleStream(req, res, type, rawId, cfg, tmoMs = 0) {
   const publicBaseUrl = getPublicBaseUrl(req);
-  const effectiveTmo = tmoMs >= 2000 ? tmoMs : 10400;
+  const effectiveTmo = Math.min(9500, tmoMs >= 2000 ? tmoMs : 9400);
   const key = `${publicBaseUrl}|${type}|${rawId}|${cfg.cno ? 1 : 0}|${cfg.vega ? 1 : 0}|${cfg.fli ? 1 : 0}|${cfg.bikiniflix ? 1 : 0}|${cfg.movieshunt ? 1 : 0}|${cfg.moviesdrive ? 1 : 0}|${effectiveTmo}`;
 
   let work = INFLIGHT.get(key);
@@ -494,6 +494,10 @@ function createServer() {
     if (hgm) {
       return hg.handleImageProxy(req, res, hgm[1]);
     }
+    const hmm = /^\/hm\/img\/([A-Za-z0-9_-]+)(?:\.[a-z0-9]+)?$/i.exec(path);
+    if (hmm) {
+      return hm.handleImageProxy(req, res, hmm[1]);
+    }
     hgm = /^\/hg\/m3u8\/([A-Za-z0-9_-]+)(?:\.m3u8)?$/i.exec(path);
     if (hgm) {
       return hg.handleM3u8Proxy(req, res, hgm[1], getPublicBaseUrl(req));
@@ -693,7 +697,7 @@ function createServer() {
       const ex = {};
       if (m[2]) m[2].split('&').forEach((kv) => { const idx = kv.indexOf('='); if (idx > 0) ex[kv.slice(0, idx)] = decodeURIComponent(kv.slice(idx + 1)); });
       for (const [qk, qv] of urlObj.searchParams) if (!ex[qk]) ex[qk] = qv;
-      const metas = await hm.getCatalog(ex.genre || '', ex.search || '', Number(ex.skip || 0) || 0, tmoMs || 10000).catch(() => []);
+      const metas = await hm.getCatalog(ex.genre || '', ex.search || '', Number(ex.skip || 0) || 0, tmoMs || 10000, getPublicBaseUrl(req)).catch(() => []);
       return sendJson(res, 200, { metas });
     }
 
@@ -701,7 +705,7 @@ function createServer() {
     if (m) {
       const reqCfg = parseCfg(m[1] || null);
       if (!reqCfg.hentaimama) return sendJson(res, 200, { meta: null });
-      const meta = await hm.getMeta(m[2], tmoMs || 10000).catch(() => null);
+      const meta = await hm.getMeta(m[2], tmoMs || 10000, getPublicBaseUrl(req)).catch(() => null);
       return sendJson(res, 200, { meta });
     }
 
