@@ -11,11 +11,13 @@ const SEED_FILES = [
   path.join(__dirname, 'fli_px_verified.json'),
 ];
 
+const VEGA_BASE = (process.env.VEGA_BASE || 'https://hicine.one').replace(/\/+$/, '');
+
 async function probeVegaProxy(px, { fetchFollowPooled }) {
   const t0 = Date.now();
   try {
-    const r = await fetchFollowPooled(px, 'https://hicine.biz/hapi/search?q=Inception&page=1', {
-      headers: { Referer: 'https://hicine.biz/', Origin: 'https://hicine.biz', Accept: 'application/json, text/plain, */*' },
+    const r = await fetchFollowPooled(px, `${VEGA_BASE}/hapi/search?q=Inception&page=1`, {
+      headers: { Referer: `${VEGA_BASE}/`, Origin: VEGA_BASE, Accept: 'application/json, text/plain, */*' },
       timeoutMs: 2600,
     }, 2);
     const body = r && r.body ? r.body.toString('utf8') : '';
@@ -40,6 +42,6 @@ module.exports = createPool({
   targetGood: 48,
   maxLatencyMs: 3000,
   keepMs: 24 * 60 * 60 * 1000,
-  defaultReferer: 'https://hicine.biz/',
-  defaultOrigin: 'https://hicine.biz',
+  defaultReferer: `${VEGA_BASE}/`,
+  defaultOrigin: VEGA_BASE,
 });

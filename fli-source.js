@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const fliPool = require('./fli-pool');
+const cnoPool = require('./cno-pool');
 const { parseMasterVariants, buildSingleVariantMaster } = require('./cno-source');
 
 const BASE_URL = 'https://fli.cx';
@@ -62,9 +63,10 @@ function cacheSegment(u, hit) {
 function prefetchFliSegment(u, preferPx, originHdr) {
   if (!u || _segPrefetchCache.has(u) || _segPrefetchInflight.has(u)) return _segPrefetchInflight.get(u) || null;
   if (_segPrefetchInflight.size >= 2) return null;
-  const cands = fliPool.getFastNodesForHost(u, 16, preferPx);
+  const pool = activeFliPool();
+  const cands = pool.getFastNodesForHost(u, 16, preferPx);
   if (!cands.length) return null;
-  const p = fliPool.raceFetchBuffer(cands, u, {
+  const p = pool.raceFetchBuffer(cands, u, {
     referer: `${originHdr}/`,
     origin: originHdr,
     fixImageContentType: 'video/mp4',
@@ -274,21 +276,29 @@ async function fliDirectFetch(url, rawOpts = {}, validate = null) {
   return res;
 }
 
+function activeFliPool() {
+  const fSt = fliPool.poolStatus ? fliPool.poolStatus() : { goodCount: 0 };
+  if (fSt.goodCount > 0) return fliPool;
+  const cSt = cnoPool.poolStatus ? cnoPool.poolStatus() : { goodCount: 0 };
+  return cSt.goodCount > 0 ? cnoPool : fliPool;
+}
+
 async function fliFetchWithFallback(url, rawOpts = {}, poolOpts = {}) {
-  const st = fliPool.poolStatus ? fliPool.poolStatus() : { goodCount: 0 };
+  const pool = activeFliPool();
+  const st = pool.poolStatus ? pool.poolStatus() : { goodCount: 0 };
   if (poolOpts.preferPx === 'direct') {
     try {
       return await fliDirectFetch(url, rawOpts, poolOpts.validate);
     } catch (err) {
       if (st.goodCount > 0) {
-        return fliPool.fetchViaPool(url, rawOpts, { ...poolOpts, preferPx: undefined });
+        return pool.fetchViaPool(url, rawOpts, { ...poolOpts, preferPx: undefined });
       }
       throw err;
     }
   }
   if (st.goodCount > 0) {
     try {
-      return await fliPool.fetchViaPool(url, rawOpts, poolOpts);
+      return await pool.fetchViaPool(url, rawOpts, poolOpts);
     } catch (_) { /* fall back to direct */ }
   }
   return fliDirectFetch(url, rawOpts, poolOpts.validate);
@@ -306,16 +316,16 @@ async function getFliStreams(meta, publicBaseUrl, deadlineMs) {
   const rem = () => Math.max(900, deadlineMs - Date.now() - 180);
   const hdrs = { Referer: `${BASE_URL}/`, Origin: BASE_URL, Accept: 'application/json, text/plain, */*' };
 
-  const sourcesUrl = meta.isSeries
-    ? `${BASE_URL}/api/sources/${encodeURIComponent(meta.imdbId)}?s=${meta.season}&e=${meta.episode}`
-    : `${BASE_URL}/api/sources/${encodeURIComponent(meta.imdbId)}`;
+  const playUrl = meta.isSeries
+    ? `${BASE_URL}/api/play?id=${encodeURIComponent(meta.imdbId)}&s=${meta.season}&e=${meta.episode}`
+    : `${BASE_URL}/api/play?id=${encodeURIComponent(meta.imdbId)}`;
   const subsUrl = meta.isSeries
-    ? `${BASE_URL}/api/subtitles/${encodeURIComponent(meta.imdbId)}/${meta.season}/${meta.episode}`
-    : `${BASE_URL}/api/subtitles/${encodeURIComponent(meta.imdbId)}`;
+    ? `${BASE_URL}/api/subs?id=${encodeURIComponent(meta.imdbId)}&s=${meta.season}&e=${meta.episode}`
+    : `${BASE_URL}/api/subs?id=${encodeURIComponent(meta.imdbId)}`;
 
   let srcRes;
   try {
-    srcRes = await fliFetchWithFallback(sourcesUrl, { headers: hdrs, timeoutMs: Math.min(2400, rem()) }, {
+    srcRes = await fliFetchWithFallback(playUrl, { headers: hdrs, timeoutMs: Math.min(2800, rem()) }, {
       hedges: 4,
       maxRetries: 8,
       validate: (r) => r && r.status === 200 && r.body && r.body.toString('utf8').includes('"sources"'),
@@ -342,25 +352,46 @@ async function getFliStreams(meta, publicBaseUrl, deadlineMs) {
 
   const seenSrcUrl = new Set();
   const hlsSources = [];
-  for (const s of rawList) {
-    if (!s || s.kind !== 'hls' || !s.src || s.has === false) continue;
-    const abs = toAbsoluteUrl(s.src);
-    if (seenSrcUrl.has(abs)) continue;
+  const pushHlsUrl = (rawUrl, srvName, langHint) => {
+    const abs = toAbsoluteUrl(rawUrl);
+    if (!abs || seenSrcUrl.has(abs)) return;
     seenSrcUrl.add(abs);
-    const serverId = normalizeServerId(s.name);
+    const serverId = normalizeServerId(srvName);
     const pIdx = SERVER_PRIORITY.indexOf(serverId);
     hlsSources.push({
       serverId,
-      srvLabel: SERVER_LABELS[serverId] || String(s.name || 'Fli'),
-      langHint: s.lang || '',
+      srvLabel: SERVER_LABELS[serverId] || String(srvName || 'Fli.cx'),
+      langHint: langHint || '',
       url: abs,
       prio: pIdx >= 0 ? pIdx : 30,
     });
+  };
+  for (const s of rawList) {
+    if (!s || s.has === false) continue;
+    const kind = String(s.type || s.kind || '').toLowerCase();
+    const primaryUrl = s.file || s.src || '';
+    if ((kind && kind !== 'hls') || !primaryUrl) continue;
+    const srvBase = s.name || 'Fli.cx';
+    pushHlsUrl(primaryUrl, srvBase, s.lang || '');
+    if (Array.isArray(s.also)) {
+      for (const mirror of s.also) {
+        if (!mirror || typeof mirror !== 'string') continue;
+        try {
+          const orig = new URL(toAbsoluteUrl(primaryUrl));
+          const mUrl = new URL(orig.pathname + orig.search, mirror).href;
+          const mHost = new URL(mUrl).hostname.split('.').slice(-2, -1)[0] || srvBase;
+          pushHlsUrl(mUrl, `${srvBase} (${mHost})`, s.lang || '');
+        } catch { /* ignore invalid mirror */ }
+      }
+    }
   }
   if (!hlsSources.length) return [];
   hlsSources.sort((a, b) => a.prio - b.prio);
 
   // Fetch up to 8 master playlists concurrently with a hard deadline race so 1 slow mirror never drops fast ones
+  // Note: starlantern/rentasolarpanel hosts often CF-403 datacenter direct IPs, so prefer active pool when warmed.
+  const pool = activeFliPool();
+  const poolReady = (pool.poolStatus && pool.poolStatus().goodCount > 0);
   const fetched = [];
   const masterWaitMs = Math.max(800, deadlineMs - Date.now() - 420);
   await Promise.race([
@@ -370,7 +401,7 @@ async function getFliStreams(meta, publicBaseUrl, deadlineMs) {
         const pr = await fliFetchWithFallback(src.url, { headers: hdrs, timeoutMs: Math.min(3600, rem()) }, {
           hedges: 3,
           maxRetries: 4,
-          preferPx: srcRes.px,
+          preferPx: poolReady ? undefined : srcRes.px,
           validate: (r) => Boolean(r && (r.status === 503 || r.status === 404 || (r.status === 200 && r.body && r.body.toString('utf8').includes('#EXTM3U')))),
         });
         if (pr && pr.status === 200 && pr.body && pr.body.toString('utf8').includes('#EXTM3U')) {
@@ -573,10 +604,10 @@ async function handleFliPlay(req, res, urlObj, publicBaseUrl) {
     return serveCachedSegment(req, res, segHit);
   }
 
-  let candidates = fliPool.getFastNodesForHost(data.u, 36, data.px);
+  let candidates = activeFliPool().getFastNodesForHost(data.u, 36, data.px);
   if (!candidates.length && data.px !== 'direct') {
-    await fliPool.waitForGood(1200);
-    candidates = fliPool.getFastNodesForHost(data.u, 32, data.px);
+    await activeFliPool().waitForGood(1200);
+    candidates = activeFliPool().getFastNodesForHost(data.u, 32, data.px);
   }
   if (data.px === 'direct' || !candidates.length) {
     try {
@@ -603,7 +634,7 @@ async function handleFliPlay(req, res, urlObj, publicBaseUrl) {
     const bufCtrl = new AbortController();
     const bufTimer = setTimeout(() => bufCtrl.abort(), 8200);
     try {
-      const fetched = await fliPool.raceFetchBuffer(candidates.slice(0, 12), data.u, {
+      const fetched = await activeFliPool().raceFetchBuffer(candidates.slice(0, 12), data.u, {
         referer: `${ref}/`,
         origin: ref,
         fixImageContentType: 'video/mp4',
@@ -624,7 +655,7 @@ async function handleFliPlay(req, res, urlObj, publicBaseUrl) {
 
   const pipeHdrs = { ...req.headers, _method: req.method };
   try {
-    await fliPool.racePipeFollow(candidates, data.u, pipeHdrs, res, 5, {
+    await activeFliPool().racePipeFollow(candidates, data.u, pipeHdrs, res, 5, {
       referer: `${ref}/`,
       origin: ref,
       fixImageContentType: 'video/mp4',
@@ -676,6 +707,39 @@ async function handleFliSub(req, res, urlObj) {
         'Cache-Control': 'public, max-age=3600',
       });
       return res.end(body);
+    }
+    const km = /\/subs\/cno\/((?:movie\/\d+|tv\/\d+\/\d+\/\d+))\/([a-z]{2})/i.exec(data.u);
+    if (km && cnoPool.poolStatus && cnoPool.poolStatus().goodCount > 0) {
+      const listR = await cnoPool.fetchViaPool(`https://dexter.pw/api/subs/list/${km[1]}`, {
+        headers: { Referer: 'https://dexter.pw/', Origin: 'https://dexter.pw', Accept: 'application/json' },
+        timeoutMs: 3200,
+      }, {
+        hedges: 2,
+        maxRetries: 4,
+        validate: (x) => x && x.status === 200 && x.body && x.body.toString('utf8').includes('"files"'),
+      }).catch(() => null);
+      if (listR) {
+        const files = (JSON.parse(listR.body.toString('utf8')).files || []).filter((f) => f && f.id && String(f.lang || '').toLowerCase() === km[2].toLowerCase());
+        for (const f of files.slice(0, 3)) {
+          const fr = await cnoPool.fetchViaPool(`https://dexter.pw/api/subs/file/${km[1]}/${encodeURIComponent(String(f.id))}.vtt`, {
+            headers: { Referer: 'https://dexter.pw/', Origin: 'https://dexter.pw', Accept: 'text/vtt,text/plain,*/*' },
+            timeoutMs: 3500,
+          }, {
+            hedges: 2,
+            maxRetries: 4,
+            preferPx: listR.px,
+            validate: (x) => Boolean(x && x.status === 200 && x.body && x.body.toString('utf8').includes('WEBVTT')),
+          }).catch(() => null);
+          if (fr && fr.body) {
+            res.writeHead(200, {
+              'Content-Type': 'text/vtt; charset=utf-8',
+              'Access-Control-Allow-Origin': '*',
+              'Cache-Control': 'public, max-age=3600',
+            });
+            return res.end(fr.body);
+          }
+        }
+      }
     }
     res.writeHead(404, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
     return res.end('subtitle not found');

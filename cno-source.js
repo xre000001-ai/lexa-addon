@@ -638,6 +638,7 @@ async function getCnoStreams(meta, publicBaseUrl, deadlineMs) {
   fetchedPlaylists.sort((a, b) => (srvOrder[a.srvNum] ?? (10 + a.srvNum)) - (srvOrder[b.srvNum] ?? (10 + b.srvNum)));
 
   const streams = [];
+  const seenCardKeys = new Set();
   for (const fp of fetchedPlaylists) {
     const masterText = fp.res.body.toString('utf8');
     trimMap(_m3u8Cache, 160);
@@ -654,7 +655,12 @@ async function getCnoStreams(meta, publicBaseUrl, deadlineMs) {
       subtitles,
       publicBaseUrl,
     });
-    streams.push(...cards);
+    for (const c of cards) {
+      const ck = `${c._srv || ''}|${c.quality || ''}|${c._lang || ''}|${c.title || ''}`;
+      if (seenCardKeys.has(ck)) continue;
+      seenCardKeys.add(ck);
+      streams.push(c);
+    }
   }
 
   streams.sort((a, b) => (Number(b.quality) || 0) - (Number(a.quality) || 0));

@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const vegaPool = require('./vega-pool');
 
-const API_BASE = 'https://hicine.biz';
+const API_BASE = (process.env.VEGA_BASE || 'https://hicine.one').replace(/\/+$/, '');
 const TOKEN_SECRET = process.env.LEXA_TOKEN_SECRET || crypto.createHash('sha256').update('lexa-vega-play-secret-v1').digest();
 
 const _streamCache = new Map();
@@ -345,7 +345,7 @@ function toDirectHostUrl(optionId, rawUrl) {
 function isDirectPlayableMediaUrl(u) {
   try {
     const host = new URL(u).hostname.toLowerCase();
-    if (/hicine\.biz$/i.test(host)) return false;
+    if (/hicine\.(?:biz|one|gd|bar)$/i.test(host)) return false;
     return (
       /\.r2\.cloudflarestorage\.com$/i.test(host) ||
       /\.r2\.dev$/i.test(host) ||

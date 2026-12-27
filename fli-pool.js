@@ -14,16 +14,16 @@ const SEED_FILES = [
 async function probeFliProxy(px, { fetchFollowPooled }) {
   const t0 = Date.now();
   try {
-    const r = await fetchFollowPooled(px, 'https://fli.cx/api/sources/tt1375666', {
-      headers: { Referer: 'https://fli.cx/', Origin: 'https://fli.cx', Accept: 'application/json' },
-      timeoutMs: 2600,
+    const r = await fetchFollowPooled(px, 'https://fli.cx/api/play?id=tt1375666', {
+      headers: { Referer: 'https://fli.cx/movie/tt1375666', Origin: 'https://fli.cx', Accept: 'application/json' },
+      timeoutMs: 2800,
     }, 2);
     const body = r && r.body ? r.body.toString('utf8') : '';
     if (!r || r.status !== 200 || !body.includes('"sources"')) {
       return { ok: false, reason: `fli=${r ? r.status : 'err'}`, cooldownMs: r && r.status === 403 ? 10 * 60 * 1000 : 0 };
     }
     const ms = Date.now() - t0;
-    if (ms > 2800) return { ok: false, reason: 'slow' };
+    if (ms > 3000) return { ok: false, reason: 'slow' };
     return { ok: true, ms };
   } catch (e) {
     return { ok: false, reason: e.message };
