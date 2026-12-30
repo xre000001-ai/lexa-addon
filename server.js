@@ -284,7 +284,7 @@ async function runSourceWithRetry(label, fn, srcDeadline) {
 
 async function handleStream(req, res, type, rawId, cfg, tmoMs = 0) {
   const publicBaseUrl = getPublicBaseUrl(req);
-  const effectiveTmo = Math.min(9500, tmoMs >= 2000 ? tmoMs : 9400);
+  const effectiveTmo = Math.min(7200, tmoMs >= 2000 ? tmoMs : 6400);
   const key = `${publicBaseUrl}|${type}|${rawId}|${cfg.cno ? 1 : 0}|${cfg.vega ? 1 : 0}|${cfg.fli ? 1 : 0}|${cfg.bikiniflix ? 1 : 0}|${cfg.movieshunt ? 1 : 0}|${cfg.moviesdrive ? 1 : 0}|${effectiveTmo}`;
 
   let work = INFLIGHT.get(key);

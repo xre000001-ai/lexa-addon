@@ -325,7 +325,9 @@ async function getFliStreams(meta, publicBaseUrl, deadlineMs) {
 
   let srcRes;
   try {
-    srcRes = await fliFetchWithFallback(playUrl, { headers: hdrs, timeoutMs: Math.min(2800, rem()) }, {
+    const fSt = fliPool.poolStatus ? fliPool.poolStatus() : { goodCount: 0 };
+    const playTmo = fSt.goodCount > 0 ? Math.min(2800, rem()) : Math.min(1800, rem());
+    srcRes = await fliFetchWithFallback(playUrl, { headers: hdrs, timeoutMs: playTmo }, {
       hedges: 4,
       maxRetries: 8,
       validate: (r) => r && r.status === 200 && r.body && r.body.toString('utf8').includes('"sources"'),
